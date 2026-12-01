@@ -631,10 +631,11 @@ def rollout(cfg: Optional[DictConfig] = None) -> None:
     if any(arg == "--rollout-config" or arg.startswith("--rollout-config=") for arg in sys.argv[1:]):
         parser = argparse.ArgumentParser(description="Run a YAML-configured multi-model forecast.")
         parser.add_argument("--rollout-config", required=True, type=Path)
+        parser.add_argument("overrides", nargs="*", help="Hydra overrides such as stages.coarse.repeat=1.")
         args = parser.parse_args()
         from .multimodel_rollout import run_rollout
 
-        run_rollout(args.rollout_config)
+        run_rollout(args.rollout_config, overrides=args.overrides)
         return
     _single_model_rollout()
 

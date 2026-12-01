@@ -1,11 +1,13 @@
 """Schedule forecasts on a shared timeline of normalized HEALPix fields."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 
 import torch
+from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
 from lightning.pytorch import LightningModule
 from omegaconf import DictConfig, OmegaConf
@@ -604,12 +606,16 @@ def _load_dataset(config, directory, plan):
     return dataset, datamodule
 
 
-def run_rollout(config_path: Path) -> None:
+def run_rollout(config_path: Path, overrides: Sequence[str] = ()) -> None:
     import zarr
 
     from .rollout import HealPixZarrPredictionWriter, build_prediction_trainer
 
-    config = OmegaConf.load(config_path)
+    if overrides:
+        with initialize_config_dir(config_dir=str(config_path.parent.resolve()), version_base=None):
+            config = compose(config_name=config_path.name, overrides=list(overrides))
+    else:
+        config = OmegaConf.load(config_path)
     plan = build_rollout_plan(config, config_path.parent)
     output_path = _model_path(config.output.path, config_path.parent)
     overwrite = config.output.get("overwrite", False)
