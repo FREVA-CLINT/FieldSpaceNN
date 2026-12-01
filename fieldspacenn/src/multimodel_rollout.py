@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain, zip_longest
+from itertools import chain, islice
 from pathlib import Path
 
 import torch
@@ -222,6 +222,17 @@ def _plan_invocations(stage, options, available):
         yield Invocation(stage, center, inputs)
 
 
+def _interleave_invocations(stage_invocations, calls_per_round):
+    while True:
+        advanced = False
+        for invocations, count in zip(stage_invocations, calls_per_round, strict=True):
+            for invocation in islice(invocations, count):
+                advanced = True
+                yield invocation
+        if not advanced:
+            return
+
+
 def build_rollout_plan(config: DictConfig, directory: Path) -> RolloutPlan:
     stages = []
     patch_zooms = {}
@@ -250,10 +261,11 @@ def build_rollout_plan(config: DictConfig, directory: Path) -> RolloutPlan:
         _plan_invocations(stage, config.stages[stage.name], available) for stage in stages
     ]
     if interleave:
-        invocations = [
-            invocation for invocation in chain.from_iterable(zip_longest(*stage_invocations))
-            if invocation is not None
+        calls_per_round = [
+            _integer(config.stages[stage.name].get("calls_per_round", 1), f"{stage.name}.calls_per_round", minimum=1)
+            for stage in stages
         ]
+        invocations = list(_interleave_invocations(stage_invocations, calls_per_round))
     else:
         invocations = list(chain.from_iterable(stage_invocations))
 
