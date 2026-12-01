@@ -692,6 +692,8 @@ class LightningMGDiffusionModel(LightningMGModel, LightningProbabilisticModel):
         patch_index_zooms: Dict[int, torch.Tensor],
         mask_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
         emb_groups: Sequence[Optional[Dict[str, Any]]],
+        *,
+        sample_configs: Optional[Mapping[int, Dict[str, Any]]] = None,
     ) -> List[Optional[Dict[int, torch.Tensor]]]:
         """
         Internal prediction step with sequential block-wise diffusion sampling.
@@ -703,7 +705,8 @@ class LightningMGDiffusionModel(LightningMGModel, LightningProbabilisticModel):
         :param emb_groups: Embedding groups aligned with inputs.
         :return: Output zoom-group mappings.
         """
-        sample_configs = self._get_sample_configs(stage="predict")
+        if sample_configs is None:
+            sample_configs = self._get_sample_configs(stage="predict")
         sample_configs = merge_sampling_dicts(sample_configs, patch_index_zooms)
 
         mask_groups = mask_groups if mask_groups is not None else [None] * len(source_groups)
@@ -730,7 +733,7 @@ class LightningMGDiffusionModel(LightningMGModel, LightningProbabilisticModel):
             max_zoom = max(first_target_group.keys())
         elif len(self.model.in_zooms) > 0:
             max_zooms = [max(target.keys()) for target in target_groups if target]
-max_zoom = max(max_zooms) if max_zooms else max(self.model.in_zooms)
+            max_zoom = max(max_zooms) if max_zooms else max(self.model.in_zooms)
 
         if max_zoom is None:
             return current_groups

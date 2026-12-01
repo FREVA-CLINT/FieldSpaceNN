@@ -1,5 +1,6 @@
 import math
 import operator
+from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 import torch
@@ -509,6 +510,21 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
     ) -> List[Optional[Dict[int, torch.Tensor]]]:
         sample_configs = self._get_sample_configs(stage="predict")
         sample_configs = merge_sampling_dicts(sample_configs, patch_index_zooms)
+        sample = self.prepare_residual_prediction(
+            source_groups, mask_groups, emb_groups, sample_configs
+        )
+        return self._decode_prediction_groups(
+            sample(), target_groups, sample_configs
+        )
+
+    def prepare_residual_prediction(
+        self,
+        source_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]],
+        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]],
+        sample_configs: Mapping[int, Dict[str, Any]],
+    ) -> Callable[[], List[Optional[Dict[int, torch.Tensor]]]]:
+        """Return a sampler that reuses the deterministic baseline for these inputs."""
         mask_groups = mask_groups if mask_groups is not None else [None] * len(source_groups)
         emb_groups = [
             dict(group) if group else {}
@@ -540,6 +556,28 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
             source_groups,
             mask_groups,
         )
+        return partial(
+            self._sample_residual_prediction,
+            deterministic_groups,
+            residual_template,
+            conditioning_groups,
+            source_groups,
+            mask_groups,
+            emb_groups,
+            sample_configs,
+        )
+
+    def _sample_residual_prediction(
+        self,
+        deterministic_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        residual_template: Sequence[Optional[Dict[int, torch.Tensor]]],
+        conditioning_groups: Sequence[Optional[Mapping[str, Mapping[int, torch.Tensor]]]],
+        source_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        mask_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        emb_groups: Sequence[Optional[Dict[str, Any]]],
+        sample_configs: Mapping[int, Dict[str, Any]],
+    ) -> List[Optional[Dict[int, torch.Tensor]]]:
+        """Draw one residual forecast from the prepared deterministic baseline."""
         residual_groups = self._sample_flow_groups(
             residual_template,
             mask_groups,
@@ -559,13 +597,8 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
             residual_groups,
             operator.add,
         )
-        prediction_groups = self._restore_unmasked_source_values(
+        return self._restore_unmasked_source_values(
             prediction_groups,
             source_groups,
             mask_groups,
-        )
-        return self._decode_prediction_groups(
-            prediction_groups,
-            target_groups,
-            sample_configs,
         )

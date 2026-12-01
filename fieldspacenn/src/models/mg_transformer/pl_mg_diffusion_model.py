@@ -327,6 +327,8 @@ class Lightning_MG_diffusion_transformer(LightningMGModel, LightningProbabilisti
         patch_index_zooms: Dict[int, torch.Tensor],
         mask_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
         emb_groups: Sequence[Dict[str, Any]],
+        *,
+        sample_configs: Optional[Mapping[int, Dict[str, Any]]] = None,
     ):
         """
         Internal prediction step that supports sampling and optional zoom decoding.
@@ -338,7 +340,9 @@ class Lightning_MG_diffusion_transformer(LightningMGModel, LightningProbabilisti
         :param emb_groups: Embedding groups aligned with inputs.
         :return: Output zoom-group mappings.
         """
-        sample_configs = self.trainer.predict_dataloaders.dataset.sampling_zooms_collate or self.trainer.predict_dataloaders.dataset.sampling_zooms
+        if sample_configs is None:
+            dataset = self.trainer.predict_dataloaders.dataset
+            sample_configs = dataset.sampling_zooms_collate or dataset.sampling_zooms
         sample_configs = merge_sampling_dicts(sample_configs, patch_index_zooms)
         model_kwargs = {
             'sample_configs': sample_configs,

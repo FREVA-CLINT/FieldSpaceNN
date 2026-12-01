@@ -1,20 +1,17 @@
+import logging
 import os
 from collections.abc import Mapping
 
 import hydra
 from hydra.utils import instantiate
-from lightning.pytorch import Trainer
+from lightning.pytorch import Trainer, seed_everything
 from lightning.pytorch.utilities import rank_zero_only
 from omegaconf import DictConfig, OmegaConf
-import torch
 from ..src.utils.helpers import load_pretrained_checkpoints, freeze_zoom_levels
 from ..src.data.pl_data_module import DataModule
 from ..src.data.datasets_healpix_in_memory import _resolve_distributed_context
 
-import logging
 logging.getLogger("fsspec.reference").setLevel(logging.WARNING)
-
-torch.manual_seed(42)
 
 
 def _rank_sharding_requested(cfg: DictConfig) -> bool:
@@ -101,7 +98,7 @@ def _instantiate_validation_dataset(cfg: DictConfig):
     return instantiate(cfg.dataloader.dataset, data_dict=cfg.data_split['val'])
 
 
-@hydra.main(version_base=None, config_path="../configs/", config_name="era5_prediction_flowmatching")
+@hydra.main(version_base=None, config_path="/Users/maxwitte/work/stableclimgen/fieldspacenn/configs", config_name="era5_downscaling")
 def train(cfg: DictConfig) -> None:
     """
     Main training function that initializes datasets, dataloaders, model, and trainer,
@@ -110,6 +107,8 @@ def train(cfg: DictConfig) -> None:
     :param cfg: Configuration object containing all settings for training, datasets,
                 model, and logging.
     """
+    seed_everything(cfg.get("seed", 42), workers=True)
+
     rank_sharded = _rank_sharding_requested(cfg)
     _validate_rank_sharded_training_config(cfg)
 

@@ -1,5 +1,7 @@
+import argparse
 import os
 import shutil
+import sys
 import tempfile
 import time
 from collections import OrderedDict
@@ -37,7 +39,7 @@ def _grouped_variables(data_dict: Mapping[str, Any]) -> List[List[str]]:
     return [
         list(variables)
         for group_name, variables in data_dict["variables"].items()
-        if group_name != "embedding"
+        if group_name not in {"embedding", "embedding_1D"}
     ]
 
 
@@ -112,6 +114,9 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         prediction_timedelta_chunk: Optional[int] = None,
         convention: str = "weatherbench2",
         include_initial_input_state: bool = False,
+        lead_times: Optional[Sequence[int]] = None,
+        combined_zoom: Optional[int] = None,
+        n_members: int = 1,
     ) -> None:
         super().__init__(write_interval="batch")
         self.output_path = output_path
@@ -128,8 +133,15 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         self.grouped_variables = _grouped_variables(dataset.data_dict)
         self.variables = [var for group in self.grouped_variables for var in group]
         self.npix = int(hp.nside2npix(2 ** self.zoom))
-        self.normalizer_zoom = max(dataset.var_normalizers.keys())
-        self.combined_zoom = max(int(zoom) for zoom in dataset.sampling_zooms_target.keys())
+        self.combined_zoom = (
+            max(int(zoom) for zoom in dataset.sampling_zooms_target)
+            if combined_zoom is None else combined_zoom
+        )
+        self.lead_times = lead_times
+        self.n_members = n_members
+        self.normalizer_zoom = (
+            max(dataset.var_normalizers) if lead_times is None else self.combined_zoom
+        )
 
         self._root = None
         self._arrays: Dict[str, Any] = {}
@@ -139,6 +151,8 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
 
     @property
     def n_lead_times(self) -> int:
+        if self.lead_times is not None:
+            return len(self.lead_times)
         return self.n_autoregressive_steps + (1 if self.include_initial_input_state else 0)
 
     def _build_time_index(self) -> Tuple[Dict[Tuple[int, int], int], np.ndarray, np.ndarray]:
@@ -152,7 +166,8 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
                     time_lookup[key] = len(time_lookup)
 
         time_values_by_file = self._read_time_values()
-        time_coord = np.zeros(len(time_lookup), dtype=np.int64)
+        time_dtype = np.int64 if self.lead_times is None else np.result_type(*time_values_by_file.values())
+        time_coord = np.zeros(len(time_lookup), dtype=time_dtype)
         time_file = np.zeros(len(time_lookup), dtype=np.int32)
         for key, time_array_idx in time_lookup.items():
             file_idx, source_time_idx = key
@@ -196,7 +211,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
 
         return source_attrs, level_values
 
-    def _infer_time_step(self) -> int:
+    def _infer_time_step(self) -> int | float:
         source_files = self._source_files_for_zoom()
         if not source_files:
             return 1
@@ -204,6 +219,8 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
             time_values = np.asarray(ds.time.values)
         if time_values.size < 2:
             return 1
+        if self.lead_times is not None:
+            return float(np.median(np.diff(time_values)))
         diffs = np.diff(time_values.astype(np.int64))
         if diffs.size == 0:
             return 1
@@ -226,12 +243,11 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
     ) -> None:
         npix = int(hp.nside2npix(2 ** zoom))
 
-        start_step = 0 if self.include_initial_input_state else 1
-        prediction_timedelta = np.arange(
-            start_step,
-            self.n_autoregressive_steps + 1,
-            dtype=np.int64,
-        ) * self._time_step
+        lead_times = self.lead_times
+        if lead_times is None:
+            start_step = 0 if self.include_initial_input_state else 1
+            lead_times = range(start_step, self.n_autoregressive_steps + 1)
+        prediction_timedelta = np.asarray(lead_times, dtype=np.int64) * self._time_step
         valid_time = self._time_coord[:, None] + prediction_timedelta[None, :]
         self._write_coordinate_to_group(group_root, "time", self._time_coord, ("time",))
         self._write_coordinate_to_group(group_root, "time_file", self._time_file, ("time",))
@@ -247,7 +263,18 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
             valid_time,
             ("time", "prediction_timedelta"),
         )
+        if self.lead_times is not None:
+            with xr.open_dataset(self._source_files_for_zoom()[0], decode_times=False) as dataset:
+                time_attrs = {key: dataset.time.attrs[key] for key in ("units", "calendar") if key in dataset.time.attrs}
+            group_root["time"].attrs.update(time_attrs)
+            group_root["valid_time"].attrs.update(time_attrs)
+            if " since " in time_attrs.get("units", ""):
+                group_root["prediction_timedelta"].attrs["units"] = time_attrs["units"].split(" since ", 1)[0]
         self._write_coordinate_to_group(group_root, "cell", np.arange(npix, dtype=np.int64), ("cell",))
+        if self.n_members > 1:
+            self._write_coordinate_to_group(
+                group_root, "member", np.arange(self.n_members, dtype=np.int64), ("member",)
+            )
         if zoom in self._level_values:
             self._write_coordinate_to_group(group_root, "level", self._level_values[zoom], ("level",))
 
@@ -301,7 +328,10 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
                 "healpix_zoom": self.combined_zoom,
                 "n_autoregressive_steps": self.n_autoregressive_steps,
                 "ckpt_path": self.ckpt_path,
-                "source": "fieldspacenn autoregressive rollout combined",
+                "source": (
+                    "fieldspacenn multimodel rollout" if self.lead_times is not None
+                    else "fieldspacenn autoregressive rollout combined"
+                ),
                 "convention": self.convention,
                 "include_initial_input_state": self.include_initial_input_state,
             }
@@ -314,7 +344,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         self._ensure_group_arrays(
             group_root=self._root,
             arrays=self._arrays,
-            prediction_groups=prediction["output_combined"],
+            prediction_groups=prediction.get("output_combined") or prediction["output_members"][0],
             zoom=self.combined_zoom,
         )
 
@@ -355,6 +385,11 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
             shape = (len(self._time_coord), int(n_lead), int(n_level), npix)
             chunks = (time_chunk, prediction_timedelta_chunk, int(n_level), npix)
             dims = ("time", "prediction_timedelta", "level", "cell")
+
+        if self.n_members > 1:
+            shape = (self.n_members, *shape)
+            chunks = (1, *chunks)
+            dims = ("member", *dims)
 
         array = _create_array(
             group_root,
@@ -425,25 +460,29 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         time_indices: np.ndarray,
         cells: List[np.ndarray],
         lead_offset: int = 0,
+        member: int = 0,
     ) -> None:
-        data = self.dataset.var_normalizers[self.normalizer_zoom][variable].denormalize(
-            tensor.detach().cpu().float()
-        )
+        data = tensor.detach().cpu().float()
+        if self.lead_times is None or self.dataset.normalize_data:
+            data = self.dataset.var_normalizers[self.normalizer_zoom][variable].denormalize(data)
         data_np = data.numpy().astype(np.float32, copy=False)
 
         for batch_pos, time_idx in enumerate(time_indices):
             cell_idx = cells[batch_pos]
             sample = data_np[batch_pos]
             lead_slice = slice(lead_offset, lead_offset + int(sample.shape[0]))
+            indices = (time_idx, lead_slice)
+            if self.n_members > 1:
+                indices = (member, *indices)
             if sample.shape[-1] == 1:
                 sample = sample[..., 0]
 
             if sample.ndim == 3 and sample.shape[-1] == 1:
-                arrays[variable].oindex[time_idx, lead_slice, cell_idx] = sample[:, :, 0]
+                arrays[variable].oindex[(*indices, cell_idx)] = sample[:, :, 0]
             elif sample.ndim == 3:
-                arrays[variable].oindex[time_idx, lead_slice, :, cell_idx] = np.moveaxis(sample, 1, 2)
+                arrays[variable].oindex[(*indices, slice(None), cell_idx)] = np.moveaxis(sample, 1, 2)
             elif sample.ndim == 4:
-                arrays[variable].oindex[time_idx, lead_slice, :, cell_idx, :] = np.moveaxis(sample, 1, 2)
+                arrays[variable].oindex[(*indices, slice(None), cell_idx, slice(None))] = np.moveaxis(sample, 1, 2)
             else:
                 raise ValueError(f"Unsupported sample shape for {variable}: {sample.shape}")
 
@@ -459,12 +498,13 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
     ) -> None:
         if not trainer.is_global_zero:
             return
-        if prediction is None or "output_combined" not in prediction:
+        if not prediction or not ("output_combined" in prediction or "output_members" in prediction):
             return
 
         self._init_store(prediction)
         time_indices = self._batch_time_indices(batch_indices)
-        combined_first_group = next(group for group in prediction["output_combined"] if group)
+        members = prediction["output_members"] if "output_members" in prediction else [prediction["output_combined"]]
+        combined_first_group = next(group for group in members[0] if group)
         combined_batch_size = int(_get_zoom_tensor(combined_first_group, self.combined_zoom).shape[0])
         if time_indices.size != combined_batch_size:
             raise ValueError(
@@ -480,7 +520,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         self._ensure_group_arrays(
             group_root=self._root,
             arrays=self._arrays,
-            prediction_groups=prediction["output_combined"],
+            prediction_groups=members[0],
             zoom=self.combined_zoom,
         )
         combined_cells = self._batch_patch_cells_for_zoom(
@@ -506,19 +546,21 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
                         combined_cells,
                         lead_offset=0,
                     )
-        for group_pred, variables in zip(prediction["output_combined"], self.grouped_variables):
-            if not group_pred:
-                continue
-            group_tensor = _get_zoom_tensor(group_pred, self.combined_zoom)
-            for local_var_idx, variable in enumerate(variables):
-                self._write_variable(
-                    self._arrays,
-                    variable,
-                    group_tensor[:, local_var_idx],
-                    time_indices,
-                    combined_cells,
-                    lead_offset=1 if self.include_initial_input_state else 0,
-                )
+        for member, groups in enumerate(members):
+            for group_pred, variables in zip(groups, self.grouped_variables):
+                if not group_pred:
+                    continue
+                group_tensor = _get_zoom_tensor(group_pred, self.combined_zoom)
+                for local_var_idx, variable in enumerate(variables):
+                    self._write_variable(
+                        self._arrays,
+                        variable,
+                        group_tensor[:, local_var_idx],
+                        time_indices,
+                        combined_cells,
+                        lead_offset=1 if self.include_initial_input_state else 0,
+                        member=member,
+                    )
 
 
 def build_prediction_trainer(
@@ -542,7 +584,7 @@ def build_prediction_trainer(
 
 
 @hydra.main(version_base=None, config_path="../configs/", config_name="era5_prediction_rollout")
-def rollout(cfg: DictConfig) -> None:
+def _single_model_rollout(cfg: DictConfig) -> None:
     test_dataset: BaseDataset = instantiate(cfg.dataloader.dataset, data_dict=cfg.data_split["test"])
 
     model: Any = instantiate(cfg.model)
@@ -580,6 +622,21 @@ def rollout(cfg: DictConfig) -> None:
     print(f"Rollout time: {end_time - start_time:.2f} seconds")
     print("Rollout config:")
     print(OmegaConf.to_yaml(cfg.rollout))
+
+
+def rollout(cfg: Optional[DictConfig] = None) -> None:
+    if cfg is not None:
+        _single_model_rollout(cfg)
+        return
+    if any(arg == "--rollout-config" or arg.startswith("--rollout-config=") for arg in sys.argv[1:]):
+        parser = argparse.ArgumentParser(description="Run a YAML-configured multi-model forecast.")
+        parser.add_argument("--rollout-config", required=True, type=Path)
+        args = parser.parse_args()
+        from .multimodel_rollout import run_rollout
+
+        run_rollout(args.rollout_config)
+        return
+    _single_model_rollout()
 
 
 if __name__ == "__main__":

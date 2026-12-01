@@ -791,8 +791,11 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
         patch_index_zooms: Dict[int, torch.Tensor],
         mask_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
         emb_groups: Sequence[Optional[Dict[str, Any]]],
+        *,
+        sample_configs: Optional[Mapping[int, Dict[str, Any]]] = None,
     ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        sample_configs = self._get_sample_configs(stage="predict")
+        if sample_configs is None:
+            sample_configs = self._get_sample_configs(stage="predict")
         sample_configs = merge_sampling_dicts(sample_configs, patch_index_zooms)
 
         mask_groups = mask_groups if mask_groups is not None else [None] * len(source_groups)
