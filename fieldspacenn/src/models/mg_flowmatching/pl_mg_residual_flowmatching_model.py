@@ -23,6 +23,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
         spatial_conditioning_masked_only: bool = False,
         spatial_noise_scale: float = 1.0,
         scale_std_by_one_minus_tau: bool = False,
+        uncertainty_loss_exponent: float = 0.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -43,6 +44,9 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
         )
         self.spatial_noise_scale = float(spatial_noise_scale)
         self.scale_std_by_one_minus_tau = bool(scale_std_by_one_minus_tau)
+        self.uncertainty_loss_exponent = float(uncertainty_loss_exponent)
+        if self.uncertainty_loss_exponent not in {0.0, 1.0, 2.0}:
+            raise ValueError("`uncertainty_loss_exponent` must be 0, 1, or 2.")
         if (
             not math.isfinite(self.spatial_noise_scale)
             or self.spatial_noise_scale < 0
@@ -166,7 +170,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
                     # so retaining the mean does not also retain log-variance storage.
                     means[zoom] = mean.clone()
                     assert sigmas is not None
-                    sigmas[zoom] = sigma * self.spatial_noise_scale
+                    sigmas[zoom] = sigma
                 else:
                     means[zoom] = prediction
             mean_groups.append(means)
@@ -231,6 +235,14 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
             if mean_group is None:
                 conditioning_groups.append(None)
                 continue
+
+            if sigma_group is not None and self.spatial_noise_scale != 1.0:
+                sigma_group = {
+                    zoom: scale * self.spatial_noise_scale
+                    if zoom in self.deterministic_zooms
+                    else scale
+                    for zoom, scale in sigma_group.items()
+                }
 
             if not self.spatial_conditioning_masked_only:
                 conditioning = {"mu": mean_group}
@@ -307,16 +319,49 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
             })
         return output_groups
 
-    def _prepare_residual_target_and_conditioning(
+    def _loss_weights_from_sigma(
+        self,
+        sigma_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+    ) -> Optional[List[Optional[Dict[int, torch.Tensor]]]]:
+        if self.uncertainty_loss_exponent == 0:
+            return None
+        if not any(sigma_groups):
+            raise ValueError(
+                "Uncertainty loss preconditioning requires a deterministic model "
+                "that predicts mean and log variance."
+            )
+
+        weights: List[Optional[Dict[int, torch.Tensor]]] = []
+        for sigma_group in sigma_groups:
+            if not sigma_group:
+                weights.append(None)
+                continue
+            group_weights = {}
+            for zoom, sigma in sigma_group.items():
+                if zoom in self.deterministic_zooms:
+                    sigma = sigma.detach()
+                    # Inverse variance can exceed the float16 range.
+                    if sigma.dtype in {torch.float16, torch.bfloat16}:
+                        sigma = sigma.float()
+                    group_weights[zoom] = sigma.clamp_min(1e-6).pow(
+                        -self.uncertainty_loss_exponent
+                    )
+            weights.append(group_weights)
+        return weights
+
+    def _prepare_flow_training_inputs(
         self,
         source_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
         target_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
         mask_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
         emb_groups: Sequence[Optional[Dict[str, Any]]],
         sample_configs: Mapping[int, Dict[str, Any]],
+        *,
+        include_loss_weights: bool = True,
     ) -> tuple[
         List[Optional[Dict[int, torch.Tensor]]],
         List[Optional[Dict[str, Dict[int, torch.Tensor]]]],
+        Optional[List[Optional[Dict[int, torch.Tensor]]]],
     ]:
         deterministic_groups, sigma_groups = self._predict_deterministic(
             source_groups,
@@ -341,6 +386,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
                 mask_groups,
             ),
             conditioning_groups,
+            self._loss_weights_from_sigma(sigma_groups) if include_loss_weights else None,
         )
 
     def _prepare_flow_target_groups(
@@ -351,7 +397,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
         emb_groups: Sequence[Optional[Dict[str, Any]]],
         sample_configs: Mapping[int, Dict[str, Any]],
     ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        residual_groups, _ = self._prepare_residual_target_and_conditioning(
+        residual_groups, _ = self._prepare_flow_target_and_conditioning(
             source_groups,
             target_groups,
             mask_groups,
@@ -371,13 +417,15 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
         List[Optional[Dict[int, torch.Tensor]]],
         Optional[List[Optional[Dict[str, Dict[int, torch.Tensor]]]]],
     ]:
-        return self._prepare_residual_target_and_conditioning(
+        residual_groups, conditioning_groups, _ = self._prepare_flow_training_inputs(
             source_groups,
             target_groups,
             mask_groups,
             emb_groups,
             sample_configs,
+            include_loss_weights=False,
         )
+        return residual_groups, conditioning_groups
 
     @staticmethod
     def _preserve_known_source_values(

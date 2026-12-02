@@ -165,6 +165,7 @@ class MGMultiLoss(nn.Module):
         group_index: int = 0,
         group_lambda: float = 1.0,
         normalizer: float = 1.0,
+        elementwise_weights: Optional[Mapping[int, torch.Tensor]] = None,
     ):
         loss_dict: Dict[str, float] = {}
         total_loss: Optional[torch.Tensor] = None
@@ -172,6 +173,7 @@ class MGMultiLoss(nn.Module):
         for zoom_level, out_zoom in output.items():
             tgt_zoom = target[zoom_level]
             mask_zoom = mask.get(zoom_level) if mask else None
+            weights_zoom = elementwise_weights.get(zoom_level) if elementwise_weights else None
             sample_conf = sample_configs.get(zoom_level) if sample_configs else None
             loss_modules = self._loss_modules_for_zoom(zoom_level)
             if not loss_modules:
@@ -198,7 +200,15 @@ class MGMultiLoss(nn.Module):
 
             for loss_fcn in loss_modules:
                 loss_mask = _mask_for_loss(loss_fcn, mask_zoom, self.masked_loss)
-                if hasattr(loss_fcn, "loss_map"):
+                if weights_zoom is not None and isinstance(loss_fcn, MSE_loss):
+                    loss_map = loss_fcn.loss_map(
+                        out_zoom,
+                        tgt_zoom,
+                        mask=loss_mask,
+                        sample_configs=sample_conf,
+                        elementwise_weights=weights_zoom,
+                    )
+                elif hasattr(loss_fcn, "loss_map"):
                     loss_map = loss_fcn.loss_map(out_zoom, tgt_zoom, mask=loss_mask, sample_configs=sample_conf)
                 else:
                     loss_map = _constant_loss_map(
@@ -266,9 +276,16 @@ class MSE_loss(nn.Module):
         output: torch.Tensor,
         target: torch.Tensor,
         mask: Optional[torch.Tensor] = None,
+        elementwise_weights: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> torch.Tensor:
-        return _masked_reduce_to_var_depth((output - target.view(output.shape)) ** 2, mask)
+        error = output - target.view(output.shape)
+        if elementwise_weights is None:
+            return _masked_reduce_to_var_depth(error ** 2, mask)
+
+        dtype = torch.promote_types(error.dtype, elementwise_weights.dtype)
+        weighted_squared_error = error.to(dtype=dtype).square() * elementwise_weights
+        return _masked_reduce_to_var_depth(weighted_squared_error, mask)
 
     def forward(self, output: torch.Tensor, target: torch.Tensor, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -465,19 +482,7 @@ class GNLL_loss(nn.Module):
         return self.loss_map(output, target, **kwargs).mean()
 
 
-class MSE_Hole_loss(nn.Module):
-    def __init__(self, grid_layer: Optional[GridLayer] = None):
-        super().__init__()
-
-    def loss_map(
-        self,
-        output: torch.Tensor,
-        target: torch.Tensor,
-        mask: Optional[torch.Tensor] = None,
-        **kwargs: Any,
-    ) -> torch.Tensor:
-        return _masked_reduce_to_var_depth((output - target.view(output.shape)) ** 2, mask)
-
+class MSE_Hole_loss(MSE_loss):
     def forward(self, output: torch.Tensor, target: torch.Tensor, mask: Optional[torch.Tensor] = None, **kwargs: Any):
         return self.loss_map(output, target, mask=mask, **kwargs).mean()
 

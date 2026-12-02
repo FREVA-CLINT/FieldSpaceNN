@@ -202,6 +202,7 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
         mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]],
         emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]],
         prefix: str,
+        loss_weight_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         mask_groups = list(mask_groups) if mask_groups is not None else [None] * len(source_groups)
         emb_groups = list(emb_groups) if emb_groups is not None else [None] * len(source_groups)
@@ -275,6 +276,11 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
                 group_index=group_input["group_index"],
                 group_lambda=effective_group_lambda,
                 normalizer=normalizer,
+                elementwise_weights=(
+                    loss_weight_groups[group_input["group_index"]]
+                    if loss_weight_groups is not None
+                    else None
+                ),
             )
             total_loss = total_loss + loss
             self._merge_loss_dict(loss_dict_total, loss_dict)
@@ -328,6 +334,7 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
         conditioning_groups: Optional[
             Sequence[Optional[Mapping[str, Mapping[int, torch.Tensor]]]]
         ] = None,
+        loss_weight_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         batch_size, device = self._get_batch_size_and_device(input_groups)
         if batch_size == 0:
@@ -354,6 +361,7 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
             mask_groups=mask_groups,
             emb_groups=emb_groups,
             prefix=f"{prefix}/block_{block_idx}",
+            loss_weight_groups=loss_weight_groups,
         )
         return block_loss, block_loss_dict
 
@@ -390,6 +398,23 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
             ),
             None,
         )
+
+    def _prepare_flow_training_inputs(
+        self,
+        source_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        target_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        mask_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        emb_groups: Sequence[Optional[Dict[str, Any]]],
+        sample_configs: Mapping[int, Dict[str, Any]],
+    ) -> Tuple[
+        List[Optional[Dict[int, torch.Tensor]]],
+        Optional[List[Optional[Dict[str, Dict[int, torch.Tensor]]]]],
+        Optional[List[Optional[Dict[int, torch.Tensor]]]],
+    ]:
+        targets, conditioning = self._prepare_flow_target_and_conditioning(
+            source_groups, target_groups, mask_groups, emb_groups, sample_configs
+        )
+        return targets, conditioning, None
 
     def _reconstruct_flow_prediction(
         self,
@@ -437,7 +462,8 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
         (
             flow_target_groups,
             conditioning_groups,
-        ) = self._prepare_flow_target_and_conditioning(
+            loss_weight_groups,
+        ) = self._prepare_flow_training_inputs(
             source_groups, target_groups, mask_groups, emb_groups, sample_configs
         )
 
@@ -453,6 +479,7 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
                 emb_groups=emb_groups,
                 conditioning_groups=conditioning_groups,
                 prefix="train",
+                loss_weight_groups=loss_weight_groups,
             )
             block_losses.append(block_loss)
             total_loss_dict.update(block_loss_dict)
@@ -484,7 +511,8 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
         (
             flow_target_groups,
             conditioning_groups,
-        ) = self._prepare_flow_target_and_conditioning(
+            loss_weight_groups,
+        ) = self._prepare_flow_training_inputs(
             source_groups, target_groups, mask_groups, emb_groups, sample_configs
         )
 
@@ -500,6 +528,7 @@ class LightningMGFlowMatchingModel(LightningMGModel, LightningProbabilisticModel
                 emb_groups=emb_groups,
                 conditioning_groups=conditioning_groups,
                 prefix="val",
+                loss_weight_groups=loss_weight_groups,
             )
             block_losses.append(block_loss)
             total_loss_dict.update(block_loss_dict)
