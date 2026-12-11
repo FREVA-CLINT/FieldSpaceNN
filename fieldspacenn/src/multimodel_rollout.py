@@ -12,7 +12,7 @@ from hydra.utils import instantiate
 from lightning.pytorch import LightningModule
 from omegaconf import DictConfig, OmegaConf
 
-from .data.datasets_base import _build_sample_configs_emb, _normalize_variables_config
+from .data.datasets_base import BaseDataset, _build_sample_configs_emb, _normalize_variables_config
 from .models.mg_diffusion.pl_mg_diffusion_model import LightningMGDiffusionModel
 from .models.mg_flowmatching.pl_mg_flowmatching_model import LightningMGFlowMatchingModel
 from .models.mg_flowmatching.pl_mg_residual_flowmatching_model import (
@@ -26,6 +26,7 @@ from .models.mg_transformer.pl_mg_autoregressive_model import (
 from .models.mg_transformer.pl_mg_diffusion_model import Lightning_MG_diffusion_transformer
 from .models.mg_transformer.pl_mg_model import LightningMGModel
 from .modules.grids.grid_utils import decode_zooms
+from .rollout import PRECIPITATION_VARIABLE, _grouped_variables
 from .utils.helpers import load_from_state_dict, merge_sampling_dicts
 from .utils.two_channel_prediction import split_mean_and_log_variance
 
@@ -91,6 +92,7 @@ class RolloutPlan:
     lead_times: list[int]
     n_members: int
     apply_diff: bool
+    clamp_precipitation_after_call: bool = False
 
 
 def _read_stage(name: str, options: DictConfig, directory: Path) -> Stage:
@@ -258,6 +260,9 @@ def build_rollout_plan(config: DictConfig, directory: Path) -> RolloutPlan:
     interleave = config.get("interleave", False)
     if type(interleave) is not bool:
         raise ValueError("interleave must be true or false.")
+    clamp_precipitation = config.get("clamp_precipitation_after_call", False)
+    if type(clamp_precipitation) is not bool:
+        raise ValueError("clamp_precipitation_after_call must be true or false.")
     available = {stage.name: set() for stage in stages}
     stage_invocations = [
         _plan_invocations(stage, config.stages[stage.name], available) for stage in stages
@@ -317,7 +322,7 @@ def build_rollout_plan(config: DictConfig, directory: Path) -> RolloutPlan:
         stages, invocations, source_sampling,
         {"n_past_ts": -embedding_start, "n_future_ts": embedding_end},
         components, lead_times, _integer(config.get("n_members", 1), "n_members", minimum=1),
-        apply_diff,
+        apply_diff, clamp_precipitation,
     )
 
 
@@ -451,25 +456,65 @@ def _select_output(stage, prediction, observations, center, source_aligned):
     return selected
 
 
+def _clamp_preserving_mean(field, floor, children_per_cell):
+    """Project each coarse cell's values above the floor while preserving its feasible sum."""
+    excess = (field - floor).unflatten(-3, (-1, children_per_cell))
+    total = excess.sum(dim=-3, keepdim=True).clamp_min(0)
+    ranked = excess.sort(dim=-3, descending=True).values
+    counts = torch.arange(1, children_per_cell + 1, device=field.device, dtype=field.dtype)
+    # The largest prefix offset is the shift that gives the required sum after clamping.
+    offsets = (ranked.cumsum(dim=-3) - total) / counts.view(-1, 1, 1)
+    shift = offsets.amax(dim=-3, keepdim=True)
+    projected = (excess - shift).clamp_min_(0).flatten(-4, -3) + floor
+    needs_clamp = (excess < 0).any(dim=-3, keepdim=True).expand_as(excess).flatten(-4, -3)
+    return torch.where(needs_clamp, projected, field)
+
+
 class MultiModelForecast(LightningModule):
-    def __init__(self, plan: RolloutPlan, models: dict[str, LightningMGModel]):
+    def __init__(
+        self, plan: RolloutPlan, models: dict[str, LightningMGModel], dataset: BaseDataset | None = None
+    ):
         super().__init__()
         self.plan = plan
         self.models = torch.nn.ModuleDict(models)
         self.embedding_sampling = _build_sample_configs_emb(plan.source_sampling, plan.embedding_window)
+        self.precipitation_channel = None
+        self.precipitation_normalizers = {}
+        if plan.clamp_precipitation_after_call:
+            if dataset is None:
+                raise ValueError("Precipitation clamping after model calls requires the rollout dataset.")
+            for group_index, variables in enumerate(_grouped_variables(dataset.data_dict)):
+                if PRECIPITATION_VARIABLE in variables:
+                    channel_index = variables.index(PRECIPITATION_VARIABLE)
+                    self.precipitation_channel = group_index, slice(channel_index, channel_index + 1)
+                    if dataset.normalize_data:
+                        self.precipitation_normalizers = {
+                            zoom: normalizers[PRECIPITATION_VARIABLE]
+                            for zoom, normalizers in dataset.var_normalizers.items()
+                        }
+                    break
 
     def predict_step(self, batch, batch_idx):
         observations, _, observation_masks, embeddings, patches = batch
+        frame_configs = merge_sampling_dicts(
+            {
+                zoom: {**sampling, "n_past_ts": 0, "n_future_ts": 0}
+                for zoom, sampling in self.plan.source_sampling.items()
+            },
+            patches,
+        )
         states = [{stage.name: {} for stage in self.plan.stages} for _ in range(self.plan.n_members)]
         for invocation in self.plan.invocations:
-            self._run_invocation(invocation, observations, observation_masks, embeddings, patches, states)
+            self._run_invocation(
+                invocation, observations, observation_masks, embeddings, patches, states, frame_configs
+            )
 
         return {
-            "output_members": [self._combine_outputs(state, observations, patches) for state in states],
+            "output_members": [self._combine_outputs(state, observations, frame_configs) for state in states],
             "patch_index_zooms": patches,
         }
 
-    def _run_invocation(self, invocation, observations, observation_masks, embeddings, patches, states):
+    def _run_invocation(self, invocation, observations, observation_masks, embeddings, patches, states, frame_configs):
         stage = invocation.stage
         model = self.models[stage.name]
         sample_configs = merge_sampling_dicts(stage.model_sampling, patches)
@@ -502,24 +547,86 @@ class MultiModelForecast(LightningModule):
                 )
                 selected = _select_output(stage, prediction, observations, invocation.center, False)
                 for state in members:
-                    state[stage.name].update(selected)
+                    self._store_prediction(selected, invocation, observations, state, frame_configs)
                 continue
             for state in members:
-                state[stage.name].update(
-                    _select_output(stage, sample(), observations, invocation.center, True)
-                )
+                selected = _select_output(stage, sample(), observations, invocation.center, True)
+                self._store_prediction(selected, invocation, observations, state, frame_configs)
             del sample
 
-    def _combine_outputs(self, state, observations, patches):
+    def _store_prediction(self, selected, invocation, observations, state, frame_configs):
+        stage_name = invocation.stage.name
+        state[stage_name].update(selected)
+        if self.precipitation_channel is None:
+            return
+
+        group_index, variable = self.precipitation_channel
+        precipitation_slots = [slot for slot, groups in selected.items() if groups[group_index] is not None]
+        if not self.plan.apply_diff:
+            for zoom, lead in precipitation_slots:
+                groups = selected[zoom, lead]
+                field = groups[group_index][:, variable].unsqueeze(2)
+                floor = self._precipitation_floor(field, zoom)
+                state[stage_name][zoom, lead] = self._replace_precipitation(groups, field.clamp_min(floor))
+            return
+
+        observed = observations[group_index]
+        for lead in sorted({lead for _, lead in precipitation_slots}):
+            forecasts, contributions = {}, {}
+            for zoom in observed:
+                slot = zoom, lead
+                origin = stage_name if slot in selected else invocation.inputs.get(
+                    slot, self.plan.output_components.get(zoom)
+                )
+                if origin == "source":
+                    index = lead + self.plan.source_sampling[zoom]["n_past_ts"]
+                    contributions[zoom] = observed[zoom][:, variable, index:index + 1]
+                elif origin is not None and slot in state[origin]:
+                    forecasts[zoom] = origin
+                    frame = state[origin][slot][group_index]
+                    contributions[zoom] = frame[:, variable].unsqueeze(2)
+
+            finest = max(forecasts)
+            zooms = sorted(zoom for zoom in observed if zoom <= finest)
+            if any(zoom not in contributions for zoom in zooms):
+                # The remaining scales may be forecast by a later call at this lead.
+                continue
+
+            finest_field = contributions[finest]
+            coarser = {zoom: contributions[zoom] for zoom in zooms[:-1]}
+            coarse_field = decode_zooms(coarser, frame_configs, finest)[finest] if coarser else 0
+            composed = coarse_field + finest_field
+            floor = self._precipitation_floor(composed, finest)
+            origin = forecasts[finest]
+            model = self.models[origin]
+            if (
+                len(zooms) > 1 and isinstance(model, LightningMGFlowMatchingModel)
+                and model.flow_matching.hard_residual_constraints
+            ):
+                clamped = _clamp_preserving_mean(composed, floor, 4 ** (finest - zooms[-2]))
+            else:
+                clamped = composed.clamp_min(floor)
+
+            # Store the correction at the finest forecast scale for subsequent calls.
+            groups = state[origin][finest, lead]
+            residual = torch.where(clamped == composed, finest_field, clamped - coarse_field)
+            state[origin][finest, lead] = self._replace_precipitation(groups, residual)
+
+    def _precipitation_floor(self, field, zoom):
+        zero = torch.zeros_like(field[:1, :, :, :1])
+        normalizer = self.precipitation_normalizers.get(zoom)
+        return zero if normalizer is None else normalizer.normalize(zero)
+
+    def _replace_precipitation(self, groups, precipitation):
+        group_index, variable = self.precipitation_channel
+        groups = list(groups)
+        groups[group_index] = groups[group_index].clone()
+        groups[group_index][:, variable] = precipitation.squeeze(2)
+        return groups
+
+    def _combine_outputs(self, state, observations, frame_configs):
         components = self.plan.output_components
         zoom = max(components)
-        configs = merge_sampling_dicts(
-            {
-                level: {**self.plan.source_sampling[level], "n_past_ts": 0, "n_future_ts": 0}
-                for level in components
-            },
-            patches,
-        )
         result = []
         for group_index in range(len(observations)):
             fields = {}
@@ -528,7 +635,7 @@ class MultiModelForecast(LightningModule):
                 if frames[0] is not None:
                     fields[level] = torch.stack(frames, dim=2)
             if self.plan.apply_diff and fields:
-                result.append(decode_zooms(fields, configs, zoom))
+                result.append(decode_zooms(fields, frame_configs, zoom))
             else:
                 result.append({zoom: fields[zoom]} if zoom in fields else {})
         return result
@@ -645,10 +752,11 @@ def run_rollout(config_path: Path, overrides: Sequence[str] = ()) -> None:
         overwrite=overwrite,
         time_chunk=config.output.get("time_chunk", 1),
         prediction_timedelta_chunk=config.output.get("prediction_timedelta_chunk"),
+        clamp_precipitation=config.output.get("clamp_precipitation", False),
     )
     trainer.callbacks.append(writer)
     trainer.predict(
-        model=MultiModelForecast(plan, models),
+        model=MultiModelForecast(plan, models, dataset),
         dataloaders=datamodule.test_dataloader(),
         return_predictions=False,
     )

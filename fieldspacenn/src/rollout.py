@@ -26,6 +26,9 @@ from .modules.grids.grid_utils import decode_zooms
 from .utils.helpers import load_from_state_dict, merge_sampling_dicts
 
 
+PRECIPITATION_VARIABLE = "total_precipitation_6hr"
+
+
 def _get_zoom_tensor(zoom_dict: Mapping[Any, torch.Tensor], zoom: int) -> torch.Tensor:
     if zoom in zoom_dict:
         return zoom_dict[zoom]
@@ -117,6 +120,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         lead_times: Optional[Sequence[int]] = None,
         combined_zoom: Optional[int] = None,
         n_members: int = 1,
+        clamp_precipitation: bool = False,
     ) -> None:
         super().__init__(write_interval="batch")
         self.output_path = output_path
@@ -129,6 +133,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         self.prediction_timedelta_chunk = int(prediction_timedelta_chunk or n_autoregressive_steps)
         self.convention = str(convention)
         self.include_initial_input_state = bool(include_initial_input_state)
+        self.clamp_precipitation = clamp_precipitation
 
         self.grouped_variables = _grouped_variables(dataset.data_dict)
         self.variables = [var for group in self.grouped_variables for var in group]
@@ -461,10 +466,13 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         cells: List[np.ndarray],
         lead_offset: int = 0,
         member: int = 0,
+        is_forecast: bool = True,
     ) -> None:
         data = tensor.detach().cpu().float()
         if self.lead_times is None or self.dataset.normalize_data:
             data = self.dataset.var_normalizers[self.normalizer_zoom][variable].denormalize(data)
+        if self.clamp_precipitation and is_forecast and variable == PRECIPITATION_VARIABLE:
+            data = data.clamp_min(0)
         data_np = data.numpy().astype(np.float32, copy=False)
 
         for batch_pos, time_idx in enumerate(time_indices):
@@ -544,7 +552,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
                         group_tensor[:, local_var_idx],
                         time_indices,
                         combined_cells,
-                        lead_offset=0,
+                        is_forecast=False,
                     )
         for member, groups in enumerate(members):
             for group_pred, variables in zip(groups, self.grouped_variables):
@@ -605,6 +613,7 @@ def _single_model_rollout(cfg: DictConfig) -> None:
         prediction_timedelta_chunk=cfg.rollout.prediction_timedelta_chunk,
         convention=cfg.rollout.convention,
         include_initial_input_state=cfg.rollout.include_initial_input_state,
+        clamp_precipitation=cfg.rollout.get("clamp_precipitation", False),
     )
 
     trainer = build_prediction_trainer(cfg.trainer, run_name="rollout")
