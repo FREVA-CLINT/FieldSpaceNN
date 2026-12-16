@@ -39,7 +39,6 @@ from .field_space_base import (
     EmbeddingFactor,
     LinEmbLayer,
     Tokenizer,
-    add_depth_overlap_from_neighbor_patches,
     add_time_overlap_from_neighbor_patches,
     align_time_embeddings_to_tokens,
 )
@@ -53,7 +52,7 @@ OperatorGroups = Union[
 OperatorSetting = Union[Sequence[Any], Sequence[Sequence[Any]]]
 MultiZoomMode = Literal["joint", "aligned_sum"]
 _DEPENDENCY_ORDER = ("variable", "time", "space")
-_FIELD_DIM_NAMES = ("batch", "variable", "time", "space", "depth")
+_FIELD_DIM_NAMES = ("batch", "variable", "time", "space")
 
 
 def _positive_head_count(value: Any) -> int:
@@ -187,15 +186,6 @@ def _axis_values(value: Any, keys: Sequence[int], name: str) -> Dict[int, Any]:
             )
         return dict(zip(keys, values))
     return {key: value for key in keys}
-
-
-def _group_values(value: Any, count: int, name: str) -> List[Any]:
-    if _is_sequence(value):
-        values = list(value)
-        if len(values) != count:
-            raise ValueError(f"{name} must have length {count}, got {len(values)}")
-        return values
-    return [value for _ in range(count)]
 
 
 def _contains_configured_value(value: Any) -> bool:
@@ -1734,7 +1724,6 @@ class FieldSpaceOperator(nn.Module):
             "v": "variable",
             "t": "time",
             "s": "space",
-            "d": "depth",
         }
 
         output_sizes = {
@@ -1796,10 +1785,10 @@ class FieldSpaceOperator(nn.Module):
         emb: Optional[Mapping[str, Any]] = None,
         sample_config: Optional[Mapping[str, Any]] = None,
     ) -> torch.Tensor:
-        """Apply the configured operator to ``(b,v,T,N,D,c)`` values."""
-        if values.ndim != 6 or values.shape[-1] != self.operator_dim:
+        """Apply the configured operator to ``(b,v,T,N,c)`` values."""
+        if values.ndim != 5 or values.shape[-1] != self.operator_dim:
             raise ValueError(
-                "FieldSpaceOperator expects (b,v,T,N,D,operator_dim), got "
+                "FieldSpaceOperator expects (b,v,T,N,operator_dim), got "
                 f"{tuple(values.shape)}"
             )
         if (
@@ -1827,7 +1816,7 @@ class FieldSpaceOperator(nn.Module):
 
         if self.local_space:
             assert self.grid_layer_sequence is not None
-            b, v, t, n, d, heads, channels = values.shape
+            b, v, t, n, heads, channels = values.shape
             expected_full = int(self.target_indices.numel())
             config = {} if sample_config is None else dict(sample_config)
             if n == expected_full:
@@ -1838,7 +1827,7 @@ class FieldSpaceOperator(nn.Module):
                 ) if self.include_neighbors else (None, None)
                 target = values.reshape(
                     b, v, t, self.target_indices.shape[0],
-                    self.target_indices.shape[1], d, heads, channels
+                    self.target_indices.shape[1], heads, channels
                 )
                 if not self.include_neighbors:
                     source = target
@@ -1858,16 +1847,15 @@ class FieldSpaceOperator(nn.Module):
                 n_regions = n // self.weight.out_size
                 target = values.reshape(
                     b, v, t, n_regions, self.weight.out_size,
-                    d, heads, channels
+                    heads, channels
                 )
                 if not self.include_neighbors:
                     source = target
                 spatial_ids = None
 
-            source = source.permute(0, 1, 2, 3, 5, 4, 6, 7)
             packed, metadata, dep_ids, _, _ = self._pack(
                 source,
-                ["batch", "variable", "time", "space", "depth", "sequence"],
+                ["batch", "variable", "time", "space", "sequence"],
                 "sequence",
                 variable_ids,
                 spatial_dependency_ids=spatial_ids,
@@ -1895,8 +1883,7 @@ class FieldSpaceOperator(nn.Module):
                 embedding_factor_subscript=factor_subscript,
             )
             output = self._unpack(output, metadata)
-            output = output.permute(0, 1, 2, 3, 5, 4, 6, 7)
-            output = output.reshape(b, v, t, -1, d, heads, channels)
+            output = output.reshape(b, v, t, -1, heads, channels)
         else:
             sequence_name = self.operator
             packed, metadata, dep_ids, output_ids, input_ids = self._pack(
@@ -1957,7 +1944,6 @@ class FieldSpaceOperatorConfig:
         in_zooms: Union[Sequence[int], int] = -1,
         target_zooms: Optional[Sequence[int]] = None,
         out_zooms: Optional[Sequence[int]] = None,
-        groups: Union[Sequence[bool], int] = -1,
         sequence_zooms: Optional[OperatorSetting] = None,
         include_neighbors: Optional[OperatorSetting] = None,
         ranks_in: Optional[OperatorSetting] = None,
@@ -1979,26 +1965,21 @@ class FieldSpaceOperatorConfig:
         operator_dim: Optional[int] = None,
         n_times: int = 1,
         token_len_time: Any = 1,
-        token_len_depth: Any = 1,
         token_overlap_space: bool = False,
         operator_output_overlap_space: bool = False,
         latent_operator_mlp: bool = False,
         direct_operator_mlp: bool = False,
         multizoom_mode: MultiZoomMode = "joint",
         token_overlap_time: bool = False,
-        token_overlap_depth: Any = False,
         token_overlap_mlp_time: bool = False,
-        token_overlap_mlp_depth: Any = False,
         operator_projection_rank_time: Any = None,
         operator_projection_rank_space: Any = None,
-        operator_projection_rank_depth: Any = None,
         operator_projection_rank_features: Any = None,
         operator_projection_rank_variables: Any = None,
         include_variable_dependency_operator_projection: bool = False,
         use_embedding_factor_value_projection: bool = False,
         mlp_projection_rank_time: Any = None,
         mlp_projection_rank_space: Any = None,
-        mlp_projection_rank_depth: Any = None,
         mlp_projection_rank_features: Any = None,
         mlp_projection_rank_variables: Any = None,
         include_variable_dependency_mlp: bool = False,
@@ -2015,8 +1996,7 @@ class FieldSpaceOperatorConfig:
         emb_modulation_mode: str = "shift_scale",
         dropout: Optional[float] = None,
         fac_mode: str = "Tucker",
-        n_groups_variables: Optional[Sequence[int]] = None,
-        n_groups_depths: Optional[Sequence[int]] = None,
+        n_variables: Optional[int] = None,
         **kwargs: Any,
     ) -> None:
         if kwargs:
@@ -2267,7 +2247,6 @@ class FieldSpaceOperatorConfig:
         self.in_zooms = in_zooms
         self.target_zooms = None if target_zooms is None else list(target_zooms)
         self.out_zooms = None if out_zooms is None else list(out_zooms)
-        self.groups = groups
         self.sequence_zooms = list(sequence_zooms)
         self.include_neighbors = [bool(value) for value in include_neighbors]
         self.ranks_in = ranks_in
@@ -2307,19 +2286,15 @@ class FieldSpaceOperatorConfig:
         self.operator_dim = None if operator_dim is None else int(operator_dim)
         self.n_times = int(n_times)
         self.token_len_time = token_len_time
-        self.token_len_depth = token_len_depth
         self.token_overlap_space = bool(token_overlap_space)
         self.operator_output_overlap_space = bool(operator_output_overlap_space)
         self.latent_operator_mlp = bool(latent_operator_mlp)
         self.direct_operator_mlp = bool(direct_operator_mlp)
         self.multizoom_mode = multizoom_mode
         self.token_overlap_time = bool(token_overlap_time)
-        self.token_overlap_depth = token_overlap_depth
         self.token_overlap_mlp_time = bool(token_overlap_mlp_time)
-        self.token_overlap_mlp_depth = token_overlap_mlp_depth
         self.operator_projection_rank_time = operator_projection_rank_time
         self.operator_projection_rank_space = operator_projection_rank_space
-        self.operator_projection_rank_depth = operator_projection_rank_depth
         self.operator_projection_rank_features = (
             operator_projection_rank_features
         )
@@ -2334,7 +2309,6 @@ class FieldSpaceOperatorConfig:
         )
         self.mlp_projection_rank_time = mlp_projection_rank_time
         self.mlp_projection_rank_space = mlp_projection_rank_space
-        self.mlp_projection_rank_depth = mlp_projection_rank_depth
         self.mlp_projection_rank_features = mlp_projection_rank_features
         self.mlp_projection_rank_variables = mlp_projection_rank_variables
         self.include_variable_dependency_mlp = bool(
@@ -2361,8 +2335,7 @@ class FieldSpaceOperatorConfig:
         if dropout is not None:
             self.dropout = float(dropout)
         self.fac_mode = fac_mode
-        self.n_groups_variables = n_groups_variables
-        self.n_groups_depths = n_groups_depths
+        self.n_variables = n_variables
 
 
 def _shared_zoom_value(
@@ -2612,7 +2585,6 @@ def _token_norm(
     head_wise_layer_norm: bool,
     grid_layers: Mapping[str, GridLayer],
     token_zoom: int,
-    token_len_depth: int,
     input_zoom_field: int,
     output_zoom: int,
     embed_confs: Mapping[str, Any],
@@ -2629,11 +2601,6 @@ def _token_norm(
         else [],
         int(token_zoom),
         token_len_time=1,
-        token_len_depth=(
-            int(token_len_depth)
-            if embedder is not None and embedder.has_depth()
-            else 1
-        ),
         overlap_thickness=int(embed_confs.get("token_overlap_space", False)),
         grid_layers=grid_layers,
     )
@@ -2812,15 +2779,12 @@ class _FieldSpaceOperatorPath(nn.Module):
         in_features: int,
         token_zoom: int,
         token_len_time: int,
-        token_len_depth: int,
         token_overlap_space: bool,
         operator_output_overlap_space: bool,
         latent_operator_mlp: bool,
         direct_operator_mlp: bool,
         token_overlap_time: bool,
-        token_overlap_depth: bool,
         token_overlap_mlp_time: bool,
-        token_overlap_mlp_depth: bool,
         operator_dim: int,
         num_heads: int,
         normalization_n_variables: int,
@@ -2855,11 +2819,8 @@ class _FieldSpaceOperatorPath(nn.Module):
         self.target_zooms = [int(zoom) for zoom in target_zooms]
         self.token_zoom = int(token_zoom)
         self.token_len_time = int(token_len_time)
-        self.token_len_depth = int(token_len_depth)
         self.token_overlap_time = bool(token_overlap_time)
-        self.token_overlap_depth = bool(token_overlap_depth)
         self.token_overlap_mlp_time = bool(token_overlap_mlp_time)
-        self.token_overlap_mlp_depth = bool(token_overlap_mlp_depth)
         self.latent_operator_mlp = bool(latent_operator_mlp)
         self.direct_operator_mlp = bool(direct_operator_mlp)
         self.operator_latent_mlp = bool(
@@ -2889,7 +2850,6 @@ class _FieldSpaceOperatorPath(nn.Module):
             overlap_thickness=int(token_overlap_space),
             grid_layers=grid_layers,
             token_len_time=self.token_len_time,
-            token_len_depth=self.token_len_depth,
         )
         processing_features, residual_features = self.tokenizer.get_features()
         self.residual_features = {
@@ -2898,20 +2858,17 @@ class _FieldSpaceOperatorPath(nn.Module):
         self.processing_shape = [
             self.token_len_time,
             sum(int(processing_features[zoom]) for zoom in self.in_zooms),
-            self.token_len_depth,
             int(in_features),
         ]
         self.residual_shape = [
             self.token_len_time,
             sum(self.residual_features.values()),
-            self.token_len_depth,
             int(in_features),
         ]
 
-        latent_shape = [1, 1, 1, self.operator_dim]
+        latent_shape = [1, 1, self.operator_dim]
         operator_input_shape = list(self.processing_shape)
         operator_input_shape[0] += 2 * int(self.token_overlap_time)
-        operator_input_shape[2] += 2 * int(self.token_overlap_depth)
         self.operator_input = get_layer(
             operator_input_shape,
             latent_shape,
@@ -2939,7 +2896,6 @@ class _FieldSpaceOperatorPath(nn.Module):
             head_wise_layer_norm=bool(head_wise_layer_norm),
             grid_layers=grid_layers,
             token_zoom=token_zoom,
-            token_len_depth=token_len_depth,
             input_zoom_field=input_zoom_field,
             output_zoom=self.max_zoom,
             embed_confs=embed_confs,
@@ -2976,7 +2932,6 @@ class _FieldSpaceOperatorPath(nn.Module):
 
             mlp_input_shape = list(operator_state_shape)
             mlp_input_shape[0] += 2 * int(self.token_overlap_mlp_time)
-            mlp_input_shape[2] += 2 * int(self.token_overlap_mlp_depth)
             self.mlp_input = get_layer(
                 mlp_input_shape,
                 latent_shape,
@@ -3000,7 +2955,6 @@ class _FieldSpaceOperatorPath(nn.Module):
                 head_wise_layer_norm=bool(head_wise_layer_norm),
                 grid_layers=grid_layers,
                 token_zoom=token_zoom,
-                token_len_depth=token_len_depth,
                 input_zoom_field=input_zoom_field,
                 output_zoom=self.max_zoom,
                 embed_confs=embed_confs,
@@ -3016,7 +2970,7 @@ class _FieldSpaceOperatorPath(nn.Module):
         hidden_dim = self.operator_dim * int(mlp_factor)
         self.mlp_hidden = get_layer(
             latent_shape,
-            [1, 1, 1, hidden_dim],
+            [1, 1, hidden_dim],
             ranks=list(mlp_ranks),
             n_variables=int(mlp_n_variables),
             rank_variables=mlp_rank_variables,
@@ -3026,7 +2980,7 @@ class _FieldSpaceOperatorPath(nn.Module):
         mlp_output_shape = list(self.residual_shape)
         mlp_output_shape[-1] *= update_multiplier
         self.mlp_output = get_layer(
-            [1, 1, 1, hidden_dim],
+            [1, 1, hidden_dim],
             latent_shape if self.latent_operator_mlp else mlp_output_shape,
             ranks=list(mlp_ranks),
             n_variables=int(mlp_n_variables),
@@ -3053,7 +3007,6 @@ class _FieldSpaceOperatorPath(nn.Module):
                     [
                         self.token_len_time,
                         self.residual_features[zoom],
-                        self.token_len_depth,
                         int(in_features),
                     ],
                     update,
@@ -3099,10 +3052,6 @@ class _FieldSpaceOperatorPath(nn.Module):
             operator_input = add_time_overlap_from_neighbor_patches(
                 operator_input, overlap=1, pad_mode="edge"
             )
-        if self.token_overlap_depth:
-            operator_input = add_depth_overlap_from_neighbor_patches(
-                operator_input, overlap=1, pad_mode="edge"
-            )
 
         latent = self.operator_input(
             operator_input,
@@ -3113,7 +3062,7 @@ class _FieldSpaceOperatorPath(nn.Module):
             latent,
             emb=aligned_emb,
             sample_configs=sample_configs,
-        ).reshape(*latent.shape[:5], self.operator_dim)
+        ).reshape(*latent.shape[:4], self.operator_dim)
         operator_update = self.operator_sequence(
             latent,
             emb=aligned_emb,
@@ -3122,7 +3071,7 @@ class _FieldSpaceOperatorPath(nn.Module):
         if self.operator_latent_mlp:
             operator_latent = self.operator_dropout(
                 operator_update.view(
-                    *operator_update.shape[:5], 1, 1, 1, self.operator_dim
+                    *operator_update.shape[:4], 1, 1, self.operator_dim
                 )
             )
             latent = self.mlp_norm(
@@ -3133,7 +3082,7 @@ class _FieldSpaceOperatorPath(nn.Module):
         else:
             operator_update = self.operator_output(
                 operator_update.view(
-                    *operator_update.shape[:5], 1, 1, 1, self.operator_dim
+                    *operator_update.shape[:4], 1, 1, self.operator_dim
                 ),
                 emb=aligned_emb,
                 sample_configs=sample_configs,
@@ -3147,10 +3096,6 @@ class _FieldSpaceOperatorPath(nn.Module):
             mlp_input = x
             if self.token_overlap_mlp_time:
                 mlp_input = add_time_overlap_from_neighbor_patches(
-                    mlp_input, overlap=1, pad_mode="edge"
-                )
-            if self.token_overlap_mlp_depth:
-                mlp_input = add_depth_overlap_from_neighbor_patches(
                     mlp_input, overlap=1, pad_mode="edge"
                 )
             latent = self.mlp_input(
@@ -3188,8 +3133,8 @@ class _FieldSpaceOperatorPath(nn.Module):
             residual_base = residual if self.operator_output_overlap_space else x
 
         widths = [self.residual_features[zoom] for zoom in self.in_zooms]
-        bases = residual_base.split(widths, dim=-3)
-        updates = mlp_update.split(widths, dim=-3)
+        bases = residual_base.split(widths, dim=-2)
+        updates = mlp_update.split(widths, dim=-2)
         for zoom, base, update_value in zip(self.in_zooms, bases, updates):
             if zoom not in self.target_zooms:
                 continue
@@ -3200,7 +3145,7 @@ class _FieldSpaceOperatorPath(nn.Module):
             )
             patch = rearrange(
                 updated,
-                "b v T N D t n d f -> b v (T t) (N n) (D d) f",
+                "b v T N t n f -> b v (T t) (N n) f",
             )
             x_zooms[zoom] = insert_matching_time_patch(
                 x_zooms[zoom],
@@ -3224,11 +3169,9 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
         in_features: Mapping[int, int],
         token_zoom: int,
         token_len_time: Mapping[int, int],
-        token_len_depth: int,
         token_overlap_space: bool,
         direct_operator_mlp: bool,
         token_overlap_time: bool,
-        token_overlap_depth: bool,
         operator_dim: int,
         num_heads: int,
         normalization_n_variables: int,
@@ -3264,9 +3207,7 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
             int(zoom): int(value) for zoom, value in token_len_time.items()
         }
         self.token_zoom = int(token_zoom)
-        self.token_len_depth = int(token_len_depth)
         self.token_overlap_time = bool(token_overlap_time)
-        self.token_overlap_depth = bool(token_overlap_depth)
         self.direct_operator_mlp = bool(direct_operator_mlp)
         self.operator_dim = int(operator_dim)
         self.num_heads = int(num_heads)
@@ -3287,7 +3228,7 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
         self.output_residuals = nn.ModuleDict()
         self.processing_shapes: Dict[int, List[int]] = {}
         self.residual_shapes: Dict[int, List[int]] = {}
-        latent_shape = [1, 1, 1, self.operator_dim]
+        latent_shape = [1, 1, self.operator_dim]
         update_multiplier = 2 if update == "shift_scale" else 1
         hidden_dim = self.operator_dim * int(mlp_factor)
 
@@ -3299,27 +3240,23 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
                 overlap_thickness=int(token_overlap_space),
                 grid_layers=grid_layers,
                 token_len_time=self.token_len_time[zoom],
-                token_len_depth=self.token_len_depth,
             )
             self.input_tokenizers[key] = tokenizer
             processing_features, residual_features = tokenizer.get_features()
             processing_shape = [
                 self.token_len_time[zoom],
                 int(processing_features[zoom]),
-                self.token_len_depth,
                 self.in_features[zoom],
             ]
             residual_shape = [
                 self.token_len_time[zoom],
                 int(residual_features[zoom]),
-                self.token_len_depth,
                 self.in_features[zoom],
             ]
             self.processing_shapes[zoom] = processing_shape
             self.residual_shapes[zoom] = residual_shape
             projection_shape = list(processing_shape)
             projection_shape[0] += 2 * int(self.token_overlap_time)
-            projection_shape[2] += 2 * int(self.token_overlap_depth)
             self.input_projections[key] = get_layer(
                 projection_shape,
                 latent_shape,
@@ -3348,7 +3285,7 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
                 {
                     "hidden": get_layer(
                         latent_shape,
-                        [1, 1, 1, hidden_dim],
+                        [1, 1, hidden_dim],
                         ranks=list(mlp_ranks[zoom]),
                         n_variables=int(mlp_n_variables),
                         rank_variables=mlp_rank_variables[zoom],
@@ -3362,7 +3299,7 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
                         bias=True,
                     ),
                     "output": get_layer(
-                        [1, 1, 1, hidden_dim],
+                        [1, 1, hidden_dim],
                         output_shape,
                         ranks=list(mlp_ranks[zoom]),
                         n_variables=int(mlp_n_variables),
@@ -3384,7 +3321,6 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
             head_wise_layer_norm=bool(head_wise_layer_norm),
             grid_layers=grid_layers,
             token_zoom=self.token_zoom,
-            token_len_depth=self.token_len_depth,
             input_zoom_field=input_zoom_field,
             output_zoom=self.max_zoom,
             embed_confs=embed_confs,
@@ -3482,15 +3418,11 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
                 operator_input = add_time_overlap_from_neighbor_patches(
                     operator_input, overlap=1, pad_mode="edge"
                 )
-            if self.token_overlap_depth:
-                operator_input = add_depth_overlap_from_neighbor_patches(
-                    operator_input, overlap=1, pad_mode="edge"
-                )
             projected = self.input_projections[str(zoom)](
                 operator_input,
                 emb=local_embs[zoom],
                 sample_configs=sample_configs,
-            ).reshape(*operator_input.shape[:5], self.operator_dim)
+            ).reshape(*operator_input.shape[:4], self.operator_dim)
             if projected.shape[2] != len(positions_by_zoom[zoom]):
                 raise RuntimeError(
                     f"Zoom {zoom} produced {projected.shape[2]} temporal tokens, "
@@ -3501,14 +3433,13 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
                 projected.shape[1],
                 projected.shape[3],
                 projected.shape[4],
-                projected.shape[5],
             )
             if latent_shape is None:
                 latent_shape = current_shape
             elif current_shape != latent_shape:
                 raise ValueError(
                     "aligned_sum input projections must agree on batch, variable, "
-                    "space, depth, and latent dimensions; "
+                    "space and latent dimensions; "
                     f"zoom {zoom} has {current_shape}, expected {latent_shape}"
                 )
             indices = torch.tensor(
@@ -3527,10 +3458,10 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
         if latent is None:
             raise RuntimeError("aligned_sum requires at least one input zoom")
         latent = self.operator_norm(
-            latent.view(*latent.shape[:5], 1, 1, 1, self.operator_dim),
+            latent.view(*latent.shape[:4], 1, 1, self.operator_dim),
             emb=union_emb,
             sample_configs=sample_configs,
-        ).reshape(*latent.shape[:5], self.operator_dim)
+        ).reshape(*latent.shape[:4], self.operator_dim)
         operator_latent = self.operator_sequence(
             latent,
             emb=union_emb,
@@ -3538,7 +3469,7 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
         )
         operator_latent = self.operator_dropout(
             operator_latent.view(
-                *operator_latent.shape[:5], 1, 1, 1, self.operator_dim
+                *operator_latent.shape[:4], 1, 1, self.operator_dim
             )
         )
         operator_latent = self.mlp_norm(
@@ -3573,7 +3504,7 @@ class _AlignedSumFieldSpaceOperatorPath(nn.Module):
             )
             x_zooms[zoom] = rearrange(
                 updated,
-                "b v T N D t n d f -> b v (T t) (N n) (D d) f",
+                "b v T N t n f -> b v (T t) (N n) f",
             )
         return x_zooms
 
@@ -3613,26 +3544,21 @@ class FieldSpaceOperatorBlock(nn.Module):
         share_factors_across_heads: Optional[OperatorSetting] = None,
         use_embedding_factor: Optional[OperatorSetting] = None,
         token_len_time: Any = 1,
-        token_len_depth: int = 1,
         token_overlap_space: bool = False,
         operator_output_overlap_space: bool = False,
         latent_operator_mlp: bool = False,
         direct_operator_mlp: bool = False,
         multizoom_mode: MultiZoomMode = "joint",
         token_overlap_time: bool = False,
-        token_overlap_depth: bool = False,
         token_overlap_mlp_time: bool = False,
-        token_overlap_mlp_depth: bool = False,
         operator_projection_rank_time: Any = None,
         operator_projection_rank_space: Any = None,
-        operator_projection_rank_depth: Any = None,
         operator_projection_rank_features: Any = None,
         operator_projection_rank_variables: Any = None,
         include_variable_dependency_operator_projection: bool = False,
         use_embedding_factor_value_projection: bool = False,
         mlp_projection_rank_time: Any = None,
         mlp_projection_rank_space: Any = None,
-        mlp_projection_rank_depth: Any = None,
         mlp_projection_rank_features: Any = None,
         mlp_projection_rank_variables: Any = None,
         include_variable_dependency_mlp: bool = False,
@@ -3674,7 +3600,6 @@ class FieldSpaceOperatorBlock(nn.Module):
         if multizoom_mode == "aligned_sum" and (
             operator_output_overlap_space
             or token_overlap_mlp_time
-            or token_overlap_mlp_depth
         ):
             raise ValueError(
                 "aligned_sum does not use operator_output_overlap_space or MLP "
@@ -3807,7 +3732,6 @@ class FieldSpaceOperatorBlock(nn.Module):
         operator_rank_settings = (
             (operator_projection_rank_time, "operator_projection_rank_time"),
             (operator_projection_rank_space, "operator_projection_rank_space"),
-            (operator_projection_rank_depth, "operator_projection_rank_depth"),
             (
                 operator_projection_rank_features,
                 "operator_projection_rank_features",
@@ -3816,7 +3740,6 @@ class FieldSpaceOperatorBlock(nn.Module):
         mlp_rank_settings = (
             (mlp_projection_rank_time, "mlp_projection_rank_time"),
             (mlp_projection_rank_space, "mlp_projection_rank_space"),
-            (mlp_projection_rank_depth, "mlp_projection_rank_depth"),
             (mlp_projection_rank_features, "mlp_projection_rank_features"),
         )
         if multizoom_mode == "joint":
@@ -3957,15 +3880,12 @@ class FieldSpaceOperatorBlock(nn.Module):
             in_zooms=self.in_zooms,
             target_zooms=self.target_zooms,
             token_zoom=self.token_zoom,
-            token_len_depth=int(token_len_depth),
             token_overlap_space=bool(token_overlap_space),
             operator_output_overlap_space=bool(operator_output_overlap_space),
             latent_operator_mlp=bool(latent_operator_mlp),
             direct_operator_mlp=bool(direct_operator_mlp),
             token_overlap_time=bool(token_overlap_time),
-            token_overlap_depth=bool(token_overlap_depth),
             token_overlap_mlp_time=bool(token_overlap_mlp_time),
-            token_overlap_mlp_depth=bool(token_overlap_mlp_depth),
             operator_dim=self.operator_dim,
             num_heads=num_heads,
             normalization_n_variables=(
@@ -4022,11 +3942,9 @@ class FieldSpaceOperatorBlock(nn.Module):
                 in_features=self.in_features,
                 token_zoom=self.token_zoom,
                 token_len_time=self.token_len_time,
-                token_len_depth=int(token_len_depth),
                 token_overlap_space=bool(token_overlap_space),
                 direct_operator_mlp=bool(direct_operator_mlp),
                 token_overlap_time=bool(token_overlap_time),
-                token_overlap_depth=bool(token_overlap_depth),
                 operator_dim=self.operator_dim,
                 num_heads=num_heads,
                 normalization_n_variables=(
@@ -4078,7 +3996,7 @@ class FieldSpaceOperatorBlock(nn.Module):
 
 
 class FieldSpaceOperatorModule(nn.Module):
-    """Apply field-space operator blocks to selected variable groups."""
+    """Apply field-space operators to a zoom mapping."""
 
     def __init__(
         self,
@@ -4089,13 +4007,8 @@ class FieldSpaceOperatorModule(nn.Module):
         target_zooms: Optional[Sequence[int]],
         in_features: Union[int, Sequence[int], Mapping[int, int]],
         output_features: Optional[Sequence[int]] = None,
-        n_groups_variables: Sequence[int],
-        n_groups_depths: Optional[Sequence[int]] = None,
-        groups: Union[Sequence[bool], int] = -1,
+        n_variables: int = 1,
         num_heads: int = 1,
-        token_len_depth: Any = 1,
-        token_overlap_depth: Any = False,
-        token_overlap_mlp_depth: Any = False,
         operator_output_overlap_space: bool = False,
         latent_operator_mlp: bool = False,
         direct_operator_mlp: bool = False,
@@ -4108,14 +4021,12 @@ class FieldSpaceOperatorModule(nn.Module):
         use_embedding_factor: Optional[OperatorSetting] = None,
         operator_projection_rank_time: Any = None,
         operator_projection_rank_space: Any = None,
-        operator_projection_rank_depth: Any = None,
         operator_projection_rank_features: Any = None,
         operator_projection_rank_variables: Any = None,
         include_variable_dependency_operator_projection: bool = False,
         use_embedding_factor_value_projection: bool = False,
         mlp_projection_rank_time: Any = None,
         mlp_projection_rank_space: Any = None,
-        mlp_projection_rank_depth: Any = None,
         mlp_projection_rank_features: Any = None,
         mlp_projection_rank_variables: Any = None,
         include_variable_dependency_mlp: bool = False,
@@ -4209,42 +4120,6 @@ class FieldSpaceOperatorModule(nn.Module):
                     f"{len(output_features)} values for {len(self.out_zooms)} zooms"
                 )
             self.out_features = [int(value) for value in output_features]
-        self.n_groups_variables = [int(value) for value in n_groups_variables]
-        n_groups = len(self.n_groups_variables)
-        if groups == -1:
-            self.active_groups = [True] * n_groups
-        elif _is_sequence(groups) and len(groups) == n_groups:
-            self.active_groups = [bool(value) for value in groups]
-        else:
-            raise ValueError(
-                f"groups must be -1 or a boolean list of length {n_groups}"
-            )
-        n_groups_depths = _group_values(
-            1 if n_groups_depths is None else n_groups_depths,
-            n_groups,
-            "n_groups_depths",
-        )
-        self.n_groups_depths = [int(value) for value in n_groups_depths]
-        token_len_depth = _group_values(
-            token_len_depth, n_groups, "token_len_depth"
-        )
-        token_overlap_depth = _group_values(
-            token_overlap_depth, n_groups, "token_overlap_depth"
-        )
-        token_overlap_mlp_depth = _group_values(
-            token_overlap_mlp_depth, n_groups, "token_overlap_mlp_depth"
-        )
-        operator_projection_rank_depth = _group_values(
-            operator_projection_rank_depth,
-            n_groups,
-            "operator_projection_rank_depth",
-        )
-        mlp_projection_rank_depth = _group_values(
-            mlp_projection_rank_depth,
-            n_groups,
-            "mlp_projection_rank_depth",
-        )
-
         embed_confs = {} if embed_confs is None else dict(embed_confs)
         input_zoom_field = int(embed_confs.get("input_zoom", min(self.in_zooms)))
         zoom_key = str(input_zoom_field)
@@ -4282,103 +4157,71 @@ class FieldSpaceOperatorModule(nn.Module):
                 expand_variable_dim=False,
             )
 
-        self.blocks = nn.ModuleList()
-        self.block_group_indices: List[int] = []
-        for group_index, active in enumerate(self.active_groups):
-            if not active:
-                continue
-            block_kwargs = dict(kwargs)
-            block_kwargs.update(
-                num_heads=self.num_heads,
-                mlp_factor=int(mlp_factor),
-                head_wise_layer_norm=bool(head_wise_layer_norm),
-                variable_dependent_layer_norm=bool(
-                    variable_dependent_layer_norm
-                ),
-                use_mlp_norm=bool(use_mlp_norm),
-                token_len_depth=int(token_len_depth[group_index]),
-                token_overlap_depth=bool(token_overlap_depth[group_index]),
-                token_overlap_mlp_depth=bool(
-                    token_overlap_mlp_depth[group_index]
-                ),
-                operator_output_overlap_space=bool(
-                    operator_output_overlap_space
-                ),
-                latent_operator_mlp=bool(latent_operator_mlp),
-                direct_operator_mlp=bool(direct_operator_mlp),
-                multizoom_mode=multizoom_mode,
-                constant_variable_dependency=constant_variable_dependency,
-                constant_time_dependency=constant_time_dependency,
-                constant_space_dependency=constant_space_dependency,
-                constant_in_factor=constant_in_factor,
-                constant_out_factor=constant_out_factor,
-                use_embedding_factor=use_embedding_factor,
-                operator_projection_rank_time=operator_projection_rank_time,
-                operator_projection_rank_space=operator_projection_rank_space,
-                operator_projection_rank_depth=(
-                    operator_projection_rank_depth[group_index]
-                ),
-                operator_projection_rank_features=(
-                    operator_projection_rank_features
-                ),
-                operator_projection_rank_variables=(
-                    operator_projection_rank_variables
-                ),
-                include_variable_dependency_operator_projection=(
-                    include_variable_dependency_operator_projection
-                ),
-                use_embedding_factor_value_projection=(
-                    use_embedding_factor_value_projection
-                ),
-                mlp_projection_rank_time=mlp_projection_rank_time,
-                mlp_projection_rank_space=mlp_projection_rank_space,
-                mlp_projection_rank_depth=(
-                    mlp_projection_rank_depth[group_index]
-                ),
-                mlp_projection_rank_features=mlp_projection_rank_features,
-                mlp_projection_rank_variables=mlp_projection_rank_variables,
-                include_variable_dependency_mlp=include_variable_dependency_mlp,
-                use_embedding_factor_mlp=use_embedding_factor_mlp,
-                rank_embedding=rank_embedding,
-                checkpoint_operator_groups=checkpoint_operator_groups,
+        block_kwargs = dict(kwargs)
+        block_kwargs.update(
+            num_heads=self.num_heads,
+            mlp_factor=int(mlp_factor),
+            head_wise_layer_norm=bool(head_wise_layer_norm),
+            variable_dependent_layer_norm=bool(
+                variable_dependent_layer_norm
+            ),
+            use_mlp_norm=bool(use_mlp_norm),
+            operator_output_overlap_space=bool(
+                operator_output_overlap_space
+            ),
+            latent_operator_mlp=bool(latent_operator_mlp),
+            direct_operator_mlp=bool(direct_operator_mlp),
+            multizoom_mode=multizoom_mode,
+            constant_variable_dependency=constant_variable_dependency,
+            constant_time_dependency=constant_time_dependency,
+            constant_space_dependency=constant_space_dependency,
+            constant_in_factor=constant_in_factor,
+            constant_out_factor=constant_out_factor,
+            use_embedding_factor=use_embedding_factor,
+            operator_projection_rank_time=operator_projection_rank_time,
+            operator_projection_rank_space=operator_projection_rank_space,
+            operator_projection_rank_features=(
+                operator_projection_rank_features
+            ),
+            operator_projection_rank_variables=(
+                operator_projection_rank_variables
+            ),
+            include_variable_dependency_operator_projection=(
+                include_variable_dependency_operator_projection
+            ),
+            use_embedding_factor_value_projection=(
+                use_embedding_factor_value_projection
+            ),
+            mlp_projection_rank_time=mlp_projection_rank_time,
+            mlp_projection_rank_space=mlp_projection_rank_space,
+            mlp_projection_rank_features=mlp_projection_rank_features,
+            mlp_projection_rank_variables=mlp_projection_rank_variables,
+            include_variable_dependency_mlp=include_variable_dependency_mlp,
+            use_embedding_factor_mlp=use_embedding_factor_mlp,
+            rank_embedding=rank_embedding,
+            checkpoint_operator_groups=checkpoint_operator_groups,
+        )
+        self.block = FieldSpaceOperatorBlock(
+                grid_layers=grid_layers,
+                in_zooms=self.in_zooms,
+                target_zooms=self.target_zooms,
+                in_features=in_features,
+                n_variables=n_variables,
+                embed_confs=embed_confs,
+                embed_confs_factor=embed_confs_factor,
+                embedder=shared_embedder,
+                factor_embedder=factor_embedder,
+                embedder_cache_key=embedder_cache_key,
+                **block_kwargs,
             )
-            self.blocks.append(
-                FieldSpaceOperatorBlock(
-                    grid_layers=grid_layers,
-                    in_zooms=self.in_zooms,
-                    target_zooms=self.target_zooms,
-                    in_features=in_features,
-                    n_variables=self.n_groups_variables[group_index],
-                    embed_confs=embed_confs,
-                    embed_confs_factor=embed_confs_factor,
-                    embedder=shared_embedder,
-                    factor_embedder=factor_embedder,
-                    embedder_cache_key=embedder_cache_key,
-                    **block_kwargs,
-                )
-            )
-            self.block_group_indices.append(group_index)
+
 
     def forward(
         self,
-        x_zooms_groups: List[Dict[int, torch.Tensor]],
-        emb_groups: Optional[List[Optional[Dict[str, Any]]]] = None,
-        mask_groups: Optional[List[Dict[int, torch.Tensor]]] = None,
+        x_zooms: Dict[int, torch.Tensor],
+        emb: Optional[Dict[str, Any]] = None,
+        mask_zooms: Optional[Dict[int, torch.Tensor]] = None,
         sample_configs: Optional[Mapping[int, Mapping[str, Any]]] = None,
-        **kwargs: Any,
-    ) -> List[Dict[int, torch.Tensor]]:
-        del mask_groups, kwargs
-        if emb_groups is None:
-            emb_groups = [None] * len(x_zooms_groups)
-        sample_configs = {} if sample_configs is None else sample_configs
-        for block, group_index in zip(self.blocks, self.block_group_indices):
-            x_zooms_groups[group_index] = block(
-                x_zooms_groups[group_index],
-                emb=emb_groups[group_index],
-                sample_configs=sample_configs,
-            )
-        for group_index, zooms in enumerate(x_zooms_groups):
-            x_zooms_groups[group_index] = {
-                zoom: zooms[zoom] for zoom in self.out_zooms
-            }
-        return x_zooms_groups
+    ) -> Dict[int, torch.Tensor]:
+        outputs = self.block(dict(x_zooms), emb=emb, sample_configs=sample_configs or {})
+        return {zoom: outputs[zoom] for zoom in self.out_zooms}

@@ -25,7 +25,7 @@ class HealpixUNet(MG_base_model):
         features: Sequence[int],
         in_features: int = 1,
         out_features: int = 1,
-        n_groups_variables: Sequence[int] = (1,),
+        n_variables: int = 1,
         use_neighborhood: bool = True,
         norm: str = "group",
         act: str = "silu",
@@ -35,7 +35,6 @@ class HealpixUNet(MG_base_model):
         eps: float = 1e-5,
         rank_space: Union[Optional[int], Sequence[Optional[int]]] = None,
         rank_time: Union[Optional[int], Sequence[Optional[int]]] = None,
-        rank_depth: Union[Optional[int], Sequence[Optional[int]]] = None,
         fac_mode: str = "Tucker",
         layer_confs: Optional[
             Union[Mapping[str, Any], Sequence[Mapping[str, Any]]]
@@ -67,7 +66,7 @@ class HealpixUNet(MG_base_model):
         self.in_features = int(in_features)
         self.out_features = int(out_features)
         self.in_zooms = [self.input_zoom]
-        self.n_groups_variables = [int(value) for value in n_groups_variables]
+        self.n_variables = int(n_variables)
         self.num_groups = self._expand_per_level(num_groups)
         self.num_groups_by_zoom = dict(zip(self.levels, self.num_groups))
         self.blocks_per_level = self._expand_per_level(blocks_per_level)
@@ -87,10 +86,9 @@ class HealpixUNet(MG_base_model):
 
         block_kwargs = {
             "share_weights": False,
-            "n_groups_variables": self.n_groups_variables,
+            "n_variables": self.n_variables,
             "rank_space": rank_space,
             "rank_time": rank_time,
-            "rank_depth": rank_depth,
             "fac_mode": fac_mode,
             "grid_layers": self.grid_layers,
             "use_neighborhood": use_neighborhood,
@@ -265,13 +263,8 @@ class HealpixUNet(MG_base_model):
                 "`add_refined_input` requires matching input and output features, "
                 f"got {self.in_features} and {self.out_features}."
             )
-        if not self.n_groups_variables or any(
-            value <= 0 for value in self.n_groups_variables
-        ):
-            raise ValueError(
-                "`n_groups_variables` must contain positive values, got "
-                f"{self.n_groups_variables}."
-            )
+        if self.n_variables <= 0:
+            raise ValueError("n_variables must be positive")
         missing_zooms = [
             zoom for zoom in self.levels if str(zoom) not in self.grid_layers
         ]
@@ -300,73 +293,31 @@ class HealpixUNet(MG_base_model):
             **block_kwargs,
         )
 
-    def _normalize_inputs(
-        self,
-        x_zooms_groups: Optional[Sequence[Mapping[int, torch.Tensor]]],
-    ) -> List[Dict[int, torch.Tensor]]:
-        if x_zooms_groups is None or len(x_zooms_groups) == 0:
-            raise ValueError("HealpixUNet requires at least one input group.")
-        if len(self.n_groups_variables) not in (1, len(x_zooms_groups)):
-            raise ValueError(
-                f"Expected {len(self.n_groups_variables)} input groups, got "
-                f"{len(x_zooms_groups)}."
-            )
-
-        normalized_groups: List[Dict[int, torch.Tensor]] = []
-        for group_index, group in enumerate(x_zooms_groups):
-            normalized = {int(zoom): tensor for zoom, tensor in group.items()}
-            if self.input_zoom not in normalized:
-                raise ValueError(
-                    f"Input group {group_index} is missing zoom {self.input_zoom}."
-                )
-            normalized_groups.append({self.input_zoom: normalized[self.input_zoom]})
-        return normalized_groups
+    def _normalize_inputs(self, x_zooms):
+        if self.input_zoom not in x_zooms:
+            raise ValueError(f"HealpixUNet requires input zoom {self.input_zoom}")
+        return {self.input_zoom: x_zooms[self.input_zoom]}
 
     @staticmethod
-    def _save_zoom(
-        x_zooms_groups: Sequence[Mapping[int, torch.Tensor]],
-        zoom: int,
-    ) -> List[torch.Tensor]:
-        return [group[zoom] for group in x_zooms_groups]
+    def _save_zoom(x_zooms, zoom):
+        return x_zooms[zoom]
 
     @staticmethod
-    def _concatenate_skip(
-        x_zooms_groups: Sequence[Mapping[int, torch.Tensor]],
-        skipped: Sequence[torch.Tensor],
-        zoom: int,
-    ) -> List[Dict[int, torch.Tensor]]:
-        if len(x_zooms_groups) != len(skipped):
-            raise ValueError(
-                "Decoder and skip connections contain different group counts."
-            )
-
-        concatenated: List[Dict[int, torch.Tensor]] = []
-        for group_index, (group, skip) in enumerate(
-            zip(x_zooms_groups, skipped)
-        ):
-            current = group[zoom]
-            if current.shape[:-1] != skip.shape[:-1]:
-                raise ValueError(
-                    f"Cannot concatenate skip for group {group_index}, zoom {zoom}: "
-                    f"shapes {tuple(current.shape)} and {tuple(skip.shape)} differ "
-                    "outside the feature axis."
-                )
-            concatenated.append(
-                {zoom: torch.cat((current, skip), dim=-1)}
-            )
-        return concatenated
+    def _concatenate_skip(x_zooms, skipped, zoom):
+        current = x_zooms[zoom]
+        if current.shape[:-1] != skipped.shape[:-1]:
+            raise ValueError(f"Decoder and skip shapes differ outside the feature axis at zoom {zoom}")
+        return {zoom: torch.cat((current, skipped), dim=-1)}
 
     def forward(
         self,
-        x_zooms_groups: Optional[Sequence[Mapping[int, torch.Tensor]]] = None,
-        mask_zooms_groups: Optional[
-            Sequence[Optional[Mapping[int, torch.Tensor]]]
-        ] = None,
-        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
+        x_zooms: Dict[int, torch.Tensor],
+        mask_zooms: Optional[Dict[int, torch.Tensor]] = None,
+        emb: Optional[Dict[str, Any]] = None,
         sample_configs: Optional[Mapping[int, Any]] = None,
         out_zoom: Optional[int] = None,
         **kwargs: Any,
-    ) -> List[Dict[int, torch.Tensor]]:
+    ) -> Dict[int, torch.Tensor]:
         """Run the encoder, concatenating decoder skips at matching zooms."""
         del kwargs
 
@@ -377,53 +328,53 @@ class HealpixUNet(MG_base_model):
             )
 
         sample_configs = {} if sample_configs is None else sample_configs
-        x_zooms_groups = self._normalize_inputs(x_zooms_groups)
+        x_zooms = self._normalize_inputs(x_zooms)
         residual_state = None
         residual_context = BlockWrapContext(
-            mask_groups=mask_zooms_groups,
-            emb_groups=emb_groups,
+            mask_zooms=mask_zooms or {},
+            emb=emb,
             sample_configs=sample_configs,
         )
         if self.add_refined_input is not None:
-            x_zooms_groups, residual_state = self.add_refined_input.pre(
-                x_zooms_groups,
+            x_zooms, residual_state = self.add_refined_input.pre(
+                x_zooms,
                 residual_context,
             )
-        x_zooms_groups = self.stem(
-            x_zooms_groups,
+        x_zooms = self.stem(
+            x_zooms,
             sample_configs=sample_configs,
-            emb_groups=emb_groups,
+            emb=emb,
         )
         for block in self.encoder_refinement_blocks[0]:
-            x_zooms_groups = block(
-                x_zooms_groups,
+            x_zooms = block(
+                x_zooms,
                 sample_configs=sample_configs,
-                emb_groups=emb_groups,
+                emb=emb,
             )
 
         skips = {
             self.input_zoom: self._save_zoom(
-                x_zooms_groups, self.input_zoom
+                x_zooms, self.input_zoom
             )
         }
         for level_index, (block, target_zoom) in enumerate(
             zip(self.encoder_blocks, self.levels[1:]),
             start=1,
         ):
-            x_zooms_groups = block(
-                x_zooms_groups,
+            x_zooms = block(
+                x_zooms,
                 sample_configs=sample_configs,
-                emb_groups=emb_groups,
+                emb=emb,
             )
             for refinement_block in self.encoder_refinement_blocks[level_index]:
-                x_zooms_groups = refinement_block(
-                    x_zooms_groups,
+                x_zooms = refinement_block(
+                    x_zooms,
                     sample_configs=sample_configs,
-                    emb_groups=emb_groups,
+                    emb=emb,
                 )
             if target_zoom != self.bottleneck_zoom:
                 skips[target_zoom] = self._save_zoom(
-                    x_zooms_groups, target_zoom
+                    x_zooms, target_zoom
                 )
 
         decoder_zooms = reversed(self.levels[:-1])
@@ -433,37 +384,37 @@ class HealpixUNet(MG_base_model):
             self.decoder_refinement_blocks,
             decoder_zooms,
         ):
-            x_zooms_groups = up_block(
-                x_zooms_groups,
+            x_zooms = up_block(
+                x_zooms,
                 sample_configs=sample_configs,
-                emb_groups=emb_groups,
+                emb=emb,
             )
-            x_zooms_groups = self._concatenate_skip(
-                x_zooms_groups,
+            x_zooms = self._concatenate_skip(
+                x_zooms,
                 skips[target_zoom],
                 target_zoom,
             )
-            x_zooms_groups = fusion_block(
-                x_zooms_groups,
+            x_zooms = fusion_block(
+                x_zooms,
                 sample_configs=sample_configs,
-                emb_groups=emb_groups,
+                emb=emb,
             )
             for refinement_block in refinement_blocks:
-                x_zooms_groups = refinement_block(
-                    x_zooms_groups,
+                x_zooms = refinement_block(
+                    x_zooms,
                     sample_configs=sample_configs,
-                    emb_groups=emb_groups,
+                    emb=emb,
                 )
 
-        x_zooms_groups = self.output_head(
-            x_zooms_groups,
+        x_zooms = self.output_head(
+            x_zooms,
             sample_configs=sample_configs,
-            emb_groups=emb_groups,
+            emb=emb,
         )
         if self.add_refined_input is not None:
-            x_zooms_groups = self.add_refined_input.post(
-                x_zooms_groups,
+            x_zooms = self.add_refined_input.post(
+                x_zooms,
                 residual_state,
                 residual_context,
             )
-        return x_zooms_groups
+        return x_zooms

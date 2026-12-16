@@ -280,10 +280,10 @@ class MGGaussianDiffusion:
         """
         Get the distribution q(x_t | x_0).
 
-        :param x_start: Noiseless input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x_start: Noiseless input tensor of shape ``(b, v, t, n, f)``.
         :param t: Diffusion step indices of shape ``(b,)``.
         :return: A tuple (mean, variance, log_variance), each of shape
-            ``(b, v, t, n, d, f)``.
+            ``(b, v, t, n, f)``.
         """
         mean = extract_into_tensor(self.sqrt_alphas_cumprod_zooms, t, x_start.shape) * x_start
         variance = extract_into_tensor(1.0 - self.alphas_cumprod_zooms, t, x_start.shape)
@@ -302,11 +302,11 @@ class MGGaussianDiffusion:
         In other words, sample from q(x_t | x_0).
 
         :param x_start_zooms: Initial data batch per zoom with tensors of shape
-            ``(b, v, t, n, d, f)``.
+            ``(b, v, t, n, f)``.
         :param diff_steps: Diffusion step indices of shape ``(b,)``.
         :param noise_zooms: Optional noise per zoom with tensors of shape
-            ``(b, v, t, n, d, f)``.
-        :return: A noisy version of x_start per zoom, shape ``(b, v, t, n, d, f)``.
+            ``(b, v, t, n, f)``.
+        :return: A noisy version of x_start per zoom, shape ``(b, v, t, n, f)``.
         """
         if noise_zooms is None:
             noise_zooms = self.generate_noise(x_start_zooms)
@@ -327,9 +327,9 @@ class MGGaussianDiffusion:
             q(x_{t-1} | x_t, x_0)
 
         :param x_start_zooms: Predicted x_start per zoom with tensors of shape
-            ``(b, v, t, n, d, f)``.
+            ``(b, v, t, n, f)``.
         :param x_t_zooms: Noisy inputs per zoom with tensors of shape
-            ``(b, v, t, n, d, f)``.
+            ``(b, v, t, n, f)``.
         :param diff_steps: Diffusion step indices of shape ``(b,)``.
         :return: Tuple of (mean, variance, log_variance) per zoom, each matching
             the input tensor shapes.
@@ -361,10 +361,10 @@ class MGGaussianDiffusion:
           applies standard hard clamping to [-1.0, 1.0].
 
         :param in_zooms: Predicted x_start per zoom with tensors of shape
-            ``(b, v, t, n, d, f)``.
+            ``(b, v, t, n, f)``.
         :param t: The timestep tensor of shape ``(b,)``.
         :param denoised_fn: An optional function to apply to the tensor first.
-        :return: The processed x_start per zoom of shape ``(b, v, t, n, d, f)``.
+        :return: The processed x_start per zoom of shape ``(b, v, t, n, f)``.
         """
         if denoised_fn is not None:
             # Apply custom denoising function if provided
@@ -389,115 +389,70 @@ class MGGaussianDiffusion:
         return in_zooms
 
     def p_mean_variance(
-        self,
-        model: Callable,
-        x_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        diff_steps: torch.Tensor,
-        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Dict[str, Any]]] = None,
-        denoised_fn: Optional[Callable] = None,
-        **model_kwargs
-    ) -> Dict[str, Any]:
-        """
-        Apply the model to get p(x_{t-1} | x_t) and predict the model output.
-
-        :param model: the model, which takes a list of groups and a batch of timesteps as input.
-        :param x_groups: List of per-group zoom mappings with tensors of shape
-            ``(b, v, t, n, d, f)``.
-        :param diff_steps: Diffusion step indices of shape ``(b,)``.
-        :param mask_groups: Optional list of per-group mask dictionaries with tensors
-            of shape ``(b, v, t, n, d, f)`` or broadcastable to it.
-        :param emb_groups: Optional list of embedding dictionaries.
-        :param denoised_fn: if not None, a function which applies to the
-            x_start prediction before it is used to compute means and variances.
-        :param model_kwargs: if not None, a dict of extra keyword arguments to
-            pass to the model. This can be used for conditioning.
-        :return: a dict with the following keys:
-                 - 'mean': a list of model mean output dictionaries.
-                 - 'variance': a list of model variance output dictionaries.
-                 - 'log_variance': a list of log of 'variance' dictionaries.
-                 - 'pred_xstart': a list of predicted x_start dictionaries.
-                 Each dictionary maps zoom to tensors of shape ``(b, v, t, n, d, f)``.
-        """
-        if emb_groups is None:
-            emb_groups = [{} for _ in x_groups]
-        for emb in emb_groups:
-            if emb is not None:
-                emb["DiffusionStepEmbedder"] = self._scale_steps(diff_steps)
-
-        if 'condition' in model_kwargs.keys():
-            condition = model_kwargs.pop('condition')
-            x_input_groups = [torch.cat([x_t_zooms, condition], dim=-1) if x_t_zooms else None for x_t_zooms in x_groups]
+        self, model, x_zooms, diff_steps, mask_zooms=None, emb=None,
+        denoised_fn=None, **model_kwargs,
+    ):
+        model_output_zooms = self._model_output(
+            model, x_zooms, diff_steps, mask_zooms, emb, **model_kwargs,
+        )
+        if self.model_var_type in [ModelVarType.FIXED_LARGE, ModelVarType.FIXED_SMALL]:
+            model_variance_schedule, model_log_variance_schedule = {
+                ModelVarType.FIXED_LARGE: (
+                    {int(zoom): np.append(self.posterior_variance_zooms[zoom][1], self.betas_zooms[zoom][1:]) for zoom in x_zooms.keys()},
+                    {int(zoom): np.log(np.append(self.posterior_variance_zooms[zoom][1], self.betas_zooms[zoom][1:])) for zoom in x_zooms.keys()},
+                ),
+                ModelVarType.FIXED_SMALL: (
+                    self.posterior_variance_zooms,
+                    self.posterior_log_variance_clipped_zooms,
+                ),
+            }[self.model_var_type]
+            model_variance = {int(zoom): extract_into_tensor(model_variance_schedule[zoom], diff_steps, x_zooms[zoom].shape) for zoom in x_zooms.keys()}
+            model_log_variance = {int(zoom): extract_into_tensor(model_log_variance_schedule[zoom], diff_steps, x_zooms[zoom].shape) for zoom in x_zooms.keys()}
         else:
-            x_input_groups = x_groups
+            raise NotImplementedError(self.model_var_type)
 
-        model_kwargs.update({"emb_groups": emb_groups, "mask_zooms_groups": mask_groups})
-        model_output_groups = model(x_input_groups, **model_kwargs)
-
-        output_mean_groups, output_variance_groups, output_log_variance_groups, output_pred_xstart_groups = [], [], [], []
-
-        for i, (x_zooms, model_output_zooms) in enumerate(zip(x_groups, model_output_groups)):
-            if not x_zooms:
-                output_mean_groups.append(None)
-                output_variance_groups.append(None)
-                output_log_variance_groups.append(None)
-                output_pred_xstart_groups.append(None)
-                continue
-
-            if self.model_var_type in [ModelVarType.FIXED_LARGE, ModelVarType.FIXED_SMALL]:
-                model_variance_schedule, model_log_variance_schedule = {
-                    ModelVarType.FIXED_LARGE: (
-                        {int(zoom): np.append(self.posterior_variance_zooms[zoom][1], self.betas_zooms[zoom][1:]) for zoom in x_zooms.keys()},
-                        {int(zoom): np.log(np.append(self.posterior_variance_zooms[zoom][1], self.betas_zooms[zoom][1:])) for zoom in x_zooms.keys()},
-                    ),
-                    ModelVarType.FIXED_SMALL: (
-                        self.posterior_variance_zooms,
-                        self.posterior_log_variance_clipped_zooms,
-                    ),
-                }[self.model_var_type]
-                model_variance = {int(zoom): extract_into_tensor(model_variance_schedule[zoom], diff_steps, x_zooms[zoom].shape) for zoom in x_zooms.keys()}
-                model_log_variance = {int(zoom): extract_into_tensor(model_log_variance_schedule[zoom], diff_steps, x_zooms[zoom].shape) for zoom in x_zooms.keys()}
-            else:
-                raise NotImplementedError(self.model_var_type)
-
-            if self.model_mean_type == ModelMeanType.PREVIOUS_X:
-                pred_xstart = self.process_xstart(
-                    self._predict_xstart_from_xprev(x_t_zooms=x_zooms, t=diff_steps, xprev_zooms=model_output_zooms), diff_steps, denoised_fn
-                )
-                model_mean = model_output_zooms
-            elif self.model_mean_type == ModelMeanType.START_X:
-                pred_xstart = self.process_xstart(model_output_zooms, diff_steps, denoised_fn)
-                model_mean, _, _ = self.q_posterior_mean_variance(
-                    x_start_zooms=pred_xstart, x_t_zooms=x_zooms, diff_steps=diff_steps
-                )
-            elif self.model_mean_type == ModelMeanType.EPSILON:
-                pred_xstart = self.process_xstart(
-                    self._predict_xstart_from_eps(x_t_zooms=x_zooms, t=diff_steps, eps_zooms=model_output_zooms), diff_steps, denoised_fn
-                )
-                model_mean, _, _ = self.q_posterior_mean_variance(
-                    x_start_zooms=pred_xstart, x_t_zooms=x_zooms, diff_steps=diff_steps
-                )
-            elif self.model_mean_type == ModelMeanType.V_PREDICTION:
-                pred_xstart = self.process_xstart(
-                    self._predict_xstart_from_v(x_t_zooms=x_zooms, t=diff_steps, v_zooms=model_output_zooms), diff_steps, denoised_fn
-                )
-                model_mean, _, _ = self.q_posterior_mean_variance(
-                    x_start_zooms=pred_xstart, x_t_zooms=x_zooms, diff_steps=diff_steps
-                )
-            else:
-                raise NotImplementedError(self.model_mean_type)
-
-            output_mean_groups.append(model_mean)
-            output_variance_groups.append(model_variance)
-            output_log_variance_groups.append(model_log_variance)
-            output_pred_xstart_groups.append(pred_xstart)
+        if self.model_mean_type == ModelMeanType.PREVIOUS_X:
+            pred_xstart = self.process_xstart(
+                self._predict_xstart_from_xprev(x_t_zooms=x_zooms, t=diff_steps, xprev_zooms=model_output_zooms), diff_steps, denoised_fn
+            )
+            model_mean = model_output_zooms
+        elif self.model_mean_type == ModelMeanType.START_X:
+            pred_xstart = self.process_xstart(model_output_zooms, diff_steps, denoised_fn)
+            model_mean, _, _ = self.q_posterior_mean_variance(
+                x_start_zooms=pred_xstart, x_t_zooms=x_zooms, diff_steps=diff_steps
+            )
+        elif self.model_mean_type == ModelMeanType.EPSILON:
+            pred_xstart = self.process_xstart(
+                self._predict_xstart_from_eps(x_t_zooms=x_zooms, t=diff_steps, eps_zooms=model_output_zooms), diff_steps, denoised_fn
+            )
+            model_mean, _, _ = self.q_posterior_mean_variance(
+                x_start_zooms=pred_xstart, x_t_zooms=x_zooms, diff_steps=diff_steps
+            )
+        elif self.model_mean_type == ModelMeanType.V_PREDICTION:
+            pred_xstart = self.process_xstart(
+                self._predict_xstart_from_v(x_t_zooms=x_zooms, t=diff_steps, v_zooms=model_output_zooms), diff_steps, denoised_fn
+            )
+            model_mean, _, _ = self.q_posterior_mean_variance(
+                x_start_zooms=pred_xstart, x_t_zooms=x_zooms, diff_steps=diff_steps
+            )
+        else:
+            raise NotImplementedError(self.model_mean_type)
 
         return {
-            "mean": output_mean_groups,
-            "variance": output_variance_groups,
-            "log_variance": output_log_variance_groups,
-            "pred_xstart": output_pred_xstart_groups,
+            "mean": model_mean, "variance": model_variance,
+            "log_variance": model_log_variance, "pred_xstart": pred_xstart,
         }
+
+    def _model_output(self, model, fields, diff_steps, mask_zooms, emb, **kwargs):
+        embeddings = dict(emb or {})
+        embeddings["DiffusionStepEmbedder"] = self._scale_steps(diff_steps)
+        condition = kwargs.pop("condition", None)
+        if condition is not None:
+            fields = {
+                zoom: torch.cat((field, condition[zoom] if isinstance(condition, Mapping) else condition), dim=-1)
+                for zoom, field in fields.items()
+            }
+        return model(fields, emb=embeddings, mask_zooms=mask_zooms, **kwargs)
 
     def _predict_xstart_from_eps(
         self,
@@ -508,10 +463,10 @@ class MGGaussianDiffusion:
         """
         Recover x_start from epsilon predictions.
 
-        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, d, f)``.
+        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, f)``.
         :param t: Diffusion step indices of shape ``(b,)``.
-        :param eps_zooms: Predicted epsilon per zoom of shape ``(b, v, t, n, d, f)``.
-        :return: Predicted x_start per zoom of shape ``(b, v, t, n, d, f)``.
+        :param eps_zooms: Predicted epsilon per zoom of shape ``(b, v, t, n, f)``.
+        :return: Predicted x_start per zoom of shape ``(b, v, t, n, f)``.
         """
         return {int(zoom): (
                 extract_into_tensor(self.sqrt_recip_alphas_cumprod_zooms[zoom], t, x_t_zooms[zoom].shape) * x_t_zooms[zoom]
@@ -527,10 +482,10 @@ class MGGaussianDiffusion:
         """
         Recover x_start from predictions of x_{t-1}.
 
-        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, d, f)``.
+        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, f)``.
         :param t: Diffusion step indices of shape ``(b,)``.
-        :param xprev_zooms: Predicted x_{t-1} per zoom of shape ``(b, v, t, n, d, f)``.
-        :return: Predicted x_start per zoom of shape ``(b, v, t, n, d, f)``.
+        :param xprev_zooms: Predicted x_{t-1} per zoom of shape ``(b, v, t, n, f)``.
+        :return: Predicted x_start per zoom of shape ``(b, v, t, n, f)``.
         """
         return {int(zoom): (
                 extract_into_tensor(1.0 / self.posterior_mean_coef1_zooms[zoom], t, x_t_zooms[zoom].shape) * xprev_zooms[zoom]
@@ -549,10 +504,10 @@ class MGGaussianDiffusion:
         """
         Recover x_start from v-prediction outputs.
 
-        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, d, f)``.
+        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, f)``.
         :param t: Diffusion step indices of shape ``(b,)``.
-        :param v_zooms: Predicted v per zoom of shape ``(b, v, t, n, d, f)``.
-        :return: Predicted x_start per zoom of shape ``(b, v, t, n, d, f)``.
+        :param v_zooms: Predicted v per zoom of shape ``(b, v, t, n, f)``.
+        :return: Predicted x_start per zoom of shape ``(b, v, t, n, f)``.
         """
         return {int(zoom): (
                 extract_into_tensor(self.sqrt_alphas_cumprod_zooms[zoom], t, x_t_zooms[zoom].shape) * x_t_zooms[zoom]
@@ -568,10 +523,10 @@ class MGGaussianDiffusion:
         """
         Recover epsilon from v-prediction outputs.
 
-        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, d, f)``.
+        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, f)``.
         :param t: Diffusion step indices of shape ``(b,)``.
-        :param v_zooms: Predicted v per zoom of shape ``(b, v, t, n, d, f)``.
-        :return: Predicted epsilon per zoom of shape ``(b, v, t, n, d, f)``.
+        :param v_zooms: Predicted v per zoom of shape ``(b, v, t, n, f)``.
+        :return: Predicted epsilon per zoom of shape ``(b, v, t, n, f)``.
         """
         return {int(zoom): (
                 extract_into_tensor(self.sqrt_one_minus_alphas_cumprod_zooms[zoom], t, x_t_zooms[zoom].shape) * x_t_zooms[zoom]
@@ -587,10 +542,10 @@ class MGGaussianDiffusion:
         """
         Compute v-prediction from epsilon and x_start.
 
-        :param eps_zooms: Predicted epsilon per zoom of shape ``(b, v, t, n, d, f)``.
-        :param x_start_zooms: Predicted x_start per zoom of shape ``(b, v, t, n, d, f)``.
+        :param eps_zooms: Predicted epsilon per zoom of shape ``(b, v, t, n, f)``.
+        :param x_start_zooms: Predicted x_start per zoom of shape ``(b, v, t, n, f)``.
         :param t: Diffusion step indices of shape ``(b,)``.
-        :return: Predicted v per zoom of shape ``(b, v, t, n, d, f)``.
+        :return: Predicted v per zoom of shape ``(b, v, t, n, f)``.
         """
         return {int(zoom): (
                 extract_into_tensor(self.sqrt_alphas_cumprod_zooms[zoom], t, eps_zooms[zoom].shape) * eps_zooms[zoom]
@@ -606,10 +561,10 @@ class MGGaussianDiffusion:
         """
         Recover epsilon from x_start predictions.
 
-        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, d, f)``.
+        :param x_t_zooms: Noisy inputs per zoom of shape ``(b, v, t, n, f)``.
         :param t: Diffusion step indices of shape ``(b,)``.
-        :param pred_xstart_zooms: Predicted x_start per zoom of shape ``(b, v, t, n, d, f)``.
-        :return: Predicted epsilon per zoom of shape ``(b, v, t, n, d, f)``.
+        :param pred_xstart_zooms: Predicted x_start per zoom of shape ``(b, v, t, n, f)``.
+        :return: Predicted epsilon per zoom of shape ``(b, v, t, n, f)``.
         """
         return {int(zoom): (
                 extract_into_tensor(self.sqrt_recip_alphas_cumprod_zooms[zoom], t, x_t_zooms[zoom].shape) * x_t_zooms[zoom]
@@ -628,104 +583,48 @@ class MGGaussianDiffusion:
         return t
 
     def training_losses(
-        self,
-        model: Callable,
-        gt_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        diff_steps: torch.Tensor,
-        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
-        noise_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        create_pred_xstart: bool = False,
-        **model_kwargs
-    ) -> list:
-        """
-        Compute per-group diffusion training losses.
-
-        :param model: Model callable that consumes grouped inputs and embeddings.
-        :param gt_groups: List of per-group zoom mappings with tensors of shape
-            ``(b, v, t, n, d, f)``.
-        :param diff_steps: Diffusion step indices of shape ``(b,)``.
-        :param mask_groups: Optional list of mask dictionaries per group with tensors
-            of shape ``(b, v, t, n, d, f)`` or broadcastable to it.
-        :param emb_groups: Optional list of embedding dictionaries per group.
-        :param noise_groups: Optional list of noise tensors per group with shape
-            ``(b, v, t, n, d, f)``.
-        :param create_pred_xstart: Whether to also return predicted x_start.
-        :param model_kwargs: Additional keyword arguments forwarded to the model.
-        :return: List of tuples ``(target, model_output, pred_xstart)`` per group,
-            where each element is a zoom-to-tensor mapping with shape
-            ``(b, v, t, n, d, f)`` or ``None``.
-        """
-        if noise_groups is None:
-            noise_groups = [self.generate_noise(group) if group else None for group in gt_groups]
-
-        if mask_groups is not None:
-            for i, (mask_zooms, gt_zooms, noise_zooms) in enumerate(zip(mask_groups, gt_groups, noise_groups)):
-                if mask_zooms and gt_zooms and noise_zooms:
-                    # Zero out noise where the mask disables supervision.
-                    noise_groups[i] = {int(zoom): torch.where(~mask_zooms[zoom], torch.zeros_like(gt_zooms[zoom]), noise_zooms[zoom]) for zoom in gt_zooms.keys()}
-
-        x_t_groups = [self.q_sample(gt_zooms, diff_steps, noise_zooms=noise_zooms) if gt_zooms else None
-                      for gt_zooms, noise_zooms in zip(gt_groups, noise_groups)]
-
-        # Prepare model inputs
-        if emb_groups is None:
-            emb_groups = [{} for _ in gt_groups]
-        
-        for emb in emb_groups:
-            if emb is not None:
-                emb["DiffusionStepEmbedder"] = self._scale_steps(diff_steps)
-
-        if 'condition' in model_kwargs:
-            condition = model_kwargs.pop('condition')
-            x_input_groups = [torch.cat([x_t_zooms, condition], dim=-1) if x_t_zooms else None for x_t_zooms in x_t_groups]
-        else:
-            x_input_groups = x_t_groups
-
-        model_output_groups = model(x_input_groups, emb_groups=emb_groups, mask_zooms_groups=mask_groups, **model_kwargs)
-
-        target_groups = []
-        pred_xstart_groups = []
-        
-        if self.loss_type in {LossType.MSE, LossType.RESCALED_MSE}:
-            for i, (gt_zooms, x_t_zooms, noise_zooms, model_output, mask_zooms) in enumerate(zip(gt_groups, x_t_groups, noise_groups, model_output_groups, mask_groups)):
-                if not gt_zooms:
-                    target_groups.append(None)
-                    pred_xstart_groups.append(None)
-                    continue
-
-                # Determine the target for the MSE loss based on model_mean_type
-                if self.model_mean_type == ModelMeanType.PREVIOUS_X:
-                    target_zooms = self.q_posterior_mean_variance(x_start_zooms=gt_zooms, x_t_zooms=x_t_zooms, diff_steps=diff_steps)[0]
-                elif self.model_mean_type == ModelMeanType.START_X:
-                    target_zooms = gt_zooms
-                elif self.model_mean_type == ModelMeanType.EPSILON:
-                    target_zooms = noise_zooms
-                elif self.model_mean_type == ModelMeanType.V_PREDICTION:
-                    target_zooms = self._predict_v_from_eps_and_xstart(noise_zooms, gt_zooms, diff_steps)
-                else:
-                    raise NotImplementedError(self.model_mean_type)
-                target_groups.append(target_zooms)
-
-                if mask_zooms:
-                    model_output_groups[i] = {int(zoom): torch.where(~mask_zooms[zoom], target_zooms[zoom], model_output[zoom]) for zoom in target_zooms.keys()}
-
-                if create_pred_xstart:
-                    if self.model_mean_type == ModelMeanType.START_X:
-                        pred_xstart_zooms = self.process_xstart(model_output, diff_steps, None)
-                    elif self.model_mean_type == ModelMeanType.EPSILON:
-                        pred_xstart_zooms = self.process_xstart(self._predict_xstart_from_eps(x_t_zooms=x_t_zooms, t=diff_steps, eps_zooms=model_output), diff_steps, None)
-                    elif self.model_mean_type == ModelMeanType.V_PREDICTION:
-                        pred_xstart_zooms = self.process_xstart(self._predict_xstart_from_v(x_t_zooms=x_t_zooms, t=diff_steps, v_zooms=model_output), diff_steps, None)
-                    elif self.model_mean_type == ModelMeanType.PREVIOUS_X:
-                        pred_xstart_zooms = self.process_xstart(self._predict_xstart_from_xprev(x_t_zooms=x_t_zooms, t=diff_steps, xprev_zooms=model_output), diff_steps, None)
-                    pred_xstart_groups.append(pred_xstart_zooms)
-                else:
-                    pred_xstart_groups.append(None)
-        else:
+        self, model, gt_zooms, diff_steps, mask_zooms=None, emb=None, noise_zooms=None,
+        create_pred_xstart=False, **model_kwargs,
+    ):
+        if self.loss_type not in {LossType.MSE, LossType.RESCALED_MSE}:
             raise NotImplementedError(self.loss_type)
+        if noise_zooms is None:
+            noise_zooms = self.generate_noise(gt_zooms)
+        if mask_zooms:
+            noise_zooms = {
+                zoom: torch.where(mask_zooms[zoom].bool(), noise, 0) if zoom in mask_zooms else noise
+                for zoom, noise in noise_zooms.items()
+            }
+        x_t = self.q_sample(gt_zooms, diff_steps, noise_zooms=noise_zooms)
+        output = self._model_output(model, x_t, diff_steps, mask_zooms, emb, **model_kwargs)
+        pred = None
 
-        return list(zip(target_groups, model_output_groups, pred_xstart_groups))
+        if self.model_mean_type == ModelMeanType.PREVIOUS_X:
+            target = self.q_posterior_mean_variance(gt_zooms, x_t, diff_steps)[0]
+            if create_pred_xstart:
+                pred = self._predict_xstart_from_xprev(x_t, diff_steps, output)
+        elif self.model_mean_type == ModelMeanType.START_X:
+            target = gt_zooms
+            if create_pred_xstart:
+                pred = output
+        elif self.model_mean_type == ModelMeanType.EPSILON:
+            target = noise_zooms
+            if create_pred_xstart:
+                pred = self._predict_xstart_from_eps(x_t, diff_steps, output)
+        elif self.model_mean_type == ModelMeanType.V_PREDICTION:
+            target = self._predict_v_from_eps_and_xstart(noise_zooms, gt_zooms, diff_steps)
+            if create_pred_xstart:
+                pred = self._predict_xstart_from_v(x_t, diff_steps, output)
+        else:
+            raise NotImplementedError(self.model_mean_type)
+
+        if mask_zooms:
+            output = {
+                zoom: torch.where(mask_zooms[zoom].bool(), output[zoom], value)
+                if zoom in mask_zooms else output[zoom]
+                for zoom, value in target.items()
+            }
+        return target, output, self.process_xstart(pred, diff_steps, None) if pred is not None else None
 
 
     def get_diffusion_steps(self, batch_size: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -755,8 +654,8 @@ class MGGaussianDiffusion:
         """
         Generate Gaussian noise per zoom level.
 
-        :param x_zooms: Input tensors per zoom of shape ``(b, v, t, n, d, f)``.
-        :return: Noise tensors per zoom of shape ``(b, v, t, n, d, f)``.
+        :param x_zooms: Input tensors per zoom of shape ``(b, v, t, n, f)``.
+        :return: Noise tensors per zoom of shape ``(b, v, t, n, f)``.
         """
         if self.separate_noise_on_zoom:
             noise_zooms = {int(zoom): torch.randn_like(x_zooms[zoom]) for zoom in x_zooms.keys()}
@@ -766,8 +665,7 @@ class MGGaussianDiffusion:
             noise_zooms = {}
             for zoom in x_zooms.keys():
                 # Reshape to share noise across zooms by spatially pooling.
-                noise_zooms[zoom] = noise.view(*x_zooms[zoom].shape[:3], -1, 4 ** (max_zoom - zoom),
-                                               x_zooms[zoom].shape[-2], x_zooms[zoom].shape[-1]).mean(dim=-3)
+                noise_zooms[zoom] = noise.unflatten(3, (-1, 4 ** (max_zoom - zoom))).mean(dim=4)
         return noise_zooms
 
 

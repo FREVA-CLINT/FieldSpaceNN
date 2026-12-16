@@ -21,7 +21,7 @@ class MGFlowMatchingModel(nn.Module):
         block_configs: Optional[Mapping[str, Any]] = None,
         in_zooms: Sequence[int] = (),
         in_features: int = 1,
-        n_groups_variables: Sequence[int] = (1,),
+        n_variables: int = 1,
         inference_time_ranges: Optional[Sequence[Sequence[float]]] = None,
         pretrained_block_ckpt_path: Optional[str] = None,
         **kwargs: Any,
@@ -49,7 +49,7 @@ class MGFlowMatchingModel(nn.Module):
             block_configs=block_configs,
             in_zooms=in_zooms,
             in_features=in_features,
-            n_groups_variables=n_groups_variables,
+            n_variables=n_variables,
             **kwargs,
         )
 
@@ -176,32 +176,19 @@ class MGFlowMatchingModel(nn.Module):
 
     def forward(
         self,
-        x_zooms_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        mask_zooms_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Dict[str, Any]]] = None,
-        sample_configs: Mapping[int, Any] = {},
+        x_zooms: Dict[int, torch.Tensor],
+        mask_zooms: Optional[Dict[int, torch.Tensor]] = None,
+        emb: Optional[Dict[str, Any]] = None,
+        sample_configs: Optional[Mapping[int, Any]] = None,
         out_zoom: Optional[int] = None,
         return_all: bool = False,
     ):
-        """
-        Run the sequential block stack.
-        """
-        if x_zooms_groups is None:
-            x_zooms_groups = []
-
-        current_groups = x_zooms_groups
-        block_outputs = []
-
+        outputs = []
         for block in self.blocks:
-            current_groups = block(
-                x_zooms_groups=current_groups,
-                mask_zooms_groups=mask_zooms_groups,
-                emb_groups=emb_groups,
-                sample_configs=sample_configs,
-                out_zoom=out_zoom,
+            x_zooms = block(
+                x_zooms, mask_zooms=mask_zooms, emb=emb,
+                sample_configs=sample_configs, out_zoom=out_zoom,
             )
-            block_outputs.append(current_groups)
-
-        if return_all:
-            return block_outputs
-        return current_groups
+            if return_all:
+                outputs.append(x_zooms)
+        return outputs if return_all else x_zooms

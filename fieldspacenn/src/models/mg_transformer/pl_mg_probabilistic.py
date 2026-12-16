@@ -30,26 +30,23 @@ class LightningProbabilisticModel(pl.LightningModule):
         """
         Expand the batch for probabilistic sampling and call the model-specific prediction.
 
-        :param batch: Tuple ``(source_groups, target_groups, mask_groups, emb_groups, patch_index_zooms)``
-            with tensors shaped ``(b, v, t, n, d, f)`` per zoom.
+        :param batch: Tuple ``(source, target, masks, emb, patch_index_zooms)``
+            with tensors shaped ``(b, v, t, n, f)`` per zoom.
         :param batch_index: Index of the current batch.
         :return: Dictionary with output groups and masks.
         """
-        source_groups, target_groups, mask_groups, emb_groups, patch_index_zooms = batch
+        source, target, masks, emb, patches = batch
+        if not target:
+            return {"output": target, "mask": masks}
+        batch_size = next(iter(target.values())).shape[0]
+        total_samples = batch_size * self.n_samples
 
-        first_valid_target = next((g for g in target_groups if g), None)
-        if not first_valid_target:
-            return {"output": target_groups, "mask": mask_groups}
+        def repeat_fields(fields):
+            return {zoom: value.repeat_interleave(self.n_samples, dim=0) for zoom, value in fields.items()}
 
-        batch_size = first_valid_target[max(first_valid_target.keys())].shape[0]
-        total_samples = batch_size * self.n_samples  # Total expanded batch size
+        source_rep, target_rep = repeat_fields(source), repeat_fields(target)
+        masks_rep, patches_rep = repeat_fields(masks or {}), repeat_fields(patches)
 
-        # Repeat each sample n_samples times for each group.
-        source_groups_rep = [{int(z): g[z].repeat_interleave(self.n_samples, dim=0) for z in g} if g else None for g in source_groups]
-        target_groups_rep = [{int(z): g[z].repeat_interleave(self.n_samples, dim=0) for z in g} if g else None for g in target_groups]
-        mask_groups_rep = [{int(z): g[z].repeat_interleave(self.n_samples, dim=0) for z in g} if g else None for g in mask_groups] if mask_groups else [None] * len(source_groups)
-        patch_index_zooms_rep = {k: v.repeat_interleave(self.n_samples, dim=0) for k, v in patch_index_zooms.items()}
-        
         def _normalize_emb_key(key: Any) -> Any:
             try:
                 return int(key)
@@ -147,53 +144,24 @@ class LightningProbabilisticModel(pl.LightningModule):
                 }
             return value
 
-        emb_groups_rep = []
-        if emb_groups:
-            for emb in emb_groups:
-                emb_groups_rep.append(
-                    {
-                        k: _repeat_emb_value(v, key=k)
-                        for k, v in emb.items()
-                    }
-                    if emb
-                    else None
-                )
+        emb_rep = {key: _repeat_emb_value(value, key=key) for key, value in (emb or {}).items()}
 
-        output_groups_chunks = []
-        max_batchsize = self.max_batchsize if self.max_batchsize != -1 else total_samples
-        for start in range(0, total_samples, max_batchsize):
-            end = min(start + max_batchsize, total_samples)
+        chunks = []
+        chunk_size = total_samples if self.max_batchsize == -1 else self.max_batchsize
+        for start in range(0, total_samples, chunk_size):
+            end = min(start + chunk_size, total_samples)
+            def fields_slice(fields):
+                return {zoom: value[start:end] for zoom, value in fields.items()}
+            emb_chunk = {key: _slice_emb_value(value, start, end, key=key) for key, value in emb_rep.items()}
+            chunks.append(self._predict_step(
+                fields_slice(source_rep), fields_slice(target_rep),
+                fields_slice(patches_rep), fields_slice(masks_rep), emb_chunk,
+            ))
 
-            # Slice all group structures for the current chunk
-            source_chunk = [{int(z): g[z][start:end] for z in g} if g else None for g in source_groups_rep]
-            target_chunk = [{int(z): g[z][start:end] for z in g} if g else None for g in target_groups_rep]
-            mask_chunk = [{int(z): g[z][start:end] for z in g} if g else None for g in mask_groups_rep]
-            patch_chunk = {k: v[start:end] for k, v in patch_index_zooms_rep.items()}
-            emb_chunk = []
-            if emb_groups_rep:
-                for emb_rep in emb_groups_rep:
-                    if emb_rep:
-                        chunk = {
-                            k: _slice_emb_value(v, start, end, key=k)
-                            for k, v in emb_rep.items()
-                        }
-                        emb_chunk.append(chunk)
-                    else:
-                        emb_chunk.append(None)
-
-            output_chunk = self._predict_step(source_chunk, target_chunk, patch_chunk, mask_chunk, emb_chunk)
-            output_groups_chunks.append(output_chunk)
-
-        # Concatenate chunks for each group
-        num_groups = len(source_groups)
-        output_groups = [{} for _ in range(num_groups)]
-        for i in range(num_groups):
-            if source_groups[i] is None: continue
-            # Concatenate all chunks for the i-th group
-            group_chunks = [chunk[i] for chunk in output_groups_chunks if chunk and chunk[i]]
-            if group_chunks:
-                concatenated_group = {int(z): torch.cat([c[z] for c in group_chunks], dim=0) for z in group_chunks[0]}
-                # Reshape to (batch_size, n_samples, ...)
-                output_groups[i] = {int(z): v.view(batch_size, self.n_samples, *v.shape[1:]) for z, v in concatenated_group.items()}
-
-        return {"output": output_groups, "mask": mask_groups}
+        output = {
+            zoom: torch.cat([chunk[zoom] for chunk in chunks], dim=0).unflatten(
+                0, (batch_size, self.n_samples)
+            )
+            for zoom in chunks[0]
+        }
+        return {"output": output, "mask": masks}

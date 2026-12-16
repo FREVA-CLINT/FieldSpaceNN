@@ -668,57 +668,28 @@ def to_zoom(
     in_zoom: int,
     out_zoom: int,
     mask: Optional[torch.Tensor] = None,
-    binarize_mask: bool = False
+    binarize_mask: bool = False,
 ):
-    """
-    Rescale a tensor between zoom levels by averaging or repeating.
-
-    :param x: Input tensor of shape ``(p, q, n, d, f)``.
-    :param in_zoom: Input zoom level.
-    :param out_zoom: Output zoom level.
-    :param mask: Optional mask tensor of shape ``(p, q, n, d, m)``.
-    :param binarize_mask: Whether to binarize the mask after downsampling.
-    :return: Tuple of (x_zoom, mask_zoom) with spatial dimension rescaled by the zoom factor.
-    """
+    """Rescale the cell axis of a (..., cell, feature) field."""
     if in_zoom == out_zoom:
-        mask = mask.bool() if (binarize_mask and mask is not None) else mask
+        return x, mask.bool() if mask is not None and binarize_mask else mask
+
+    scale = 4 ** abs(in_zoom - out_zoom)
+    if in_zoom < out_zoom:
+        x = x.repeat_interleave(scale, dim=-2)
+        if mask is not None:
+            mask = mask.repeat_interleave(scale, dim=-2)
+            mask = mask.bool() if binarize_mask else mask.float()
         return x, mask
 
-    scale_factor = 4 ** abs(in_zoom - out_zoom)
-    
-    prefix = x.shape[:-3]
-    dc = x.shape[-2:]
+    cells = x.unflatten(-2, (-1, scale))
+    if mask is None:
+        return cells.mean(dim=-2), None
+    weights = mask.unflatten(-2, (-1, scale))
+    total = weights.sum(dim=-2)
+    result = (cells * weights).sum(dim=-2) / total.clamp_min(1e-6)
+    return result, total.bool() if binarize_mask else total / scale
 
-    if in_zoom > out_zoom:
-        # Downsample by averaging.
-        x = x.view(*prefix, -1, scale_factor, *dc)
-        if mask is not None:
-            mask = mask.reshape(*prefix, -1, scale_factor, *mask.shape[-2:])
-            weight = mask.sum(dim=-3, keepdim=True)
-            x_zoom = (x * mask).sum(dim=-3, keepdim=True) / weight.clamp(min=1e-6)
-            x_zoom[weight == 0] = 0
-
-            mask_zoom = (weight / (1.*scale_factor))
-            if binarize_mask:
-                mask_zoom[mask_zoom > 0] = 1
-                mask_zoom = mask_zoom.bool()
-
-            x_zoom = x_zoom.view(*vt, -1, *dc)
-            mask_zoom = mask_zoom.view(*vt, -1, *mask_zoom.shape[-2:])
-            return x_zoom, mask_zoom
-        else:
-            x_zoom = x.mean(dim=-3)
-            return x_zoom, None
-
-    else:
-        # Upsample by repeating.
-        x_zoom = x.unsqueeze(-3).repeat_interleave(scale_factor, dim=-3)
-        if mask is not None:
-            mask_zoom = mask.unsqueeze(-3).repeat_interleave(scale_factor, dim=-3)
-            mask_zoom = mask_zoom * 1. if not binarize_mask else mask.bool()
-            return x_zoom, mask_zoom
-        else:
-            return x_zoom, None
 
 def insert_matching_time_patch(
     x_h: torch.Tensor,
@@ -731,7 +702,7 @@ def insert_matching_time_patch(
     """
     Insert a lower-zoom patch into a higher-zoom tensor at aligned timesteps.
 
-    :param x_h: High-zoom tensor of shape ``(b, v, t, n, d, f)``.
+    :param x_h: High-zoom tensor of shape ``(b, v, t, n, f)``.
     :param x_s: Patch tensor to insert with shape ``(b, v, t_patch, n_patch, d, f)``.
     :param zoom_h: Zoom level of x_h.
     :param zoom_target: Target zoom level for the patch.
@@ -743,7 +714,7 @@ def insert_matching_time_patch(
         return x_s
 
     batched = True
-    if x_h.dim() < 6:
+    if x_h.ndim == 4:
         x_h = x_h.unsqueeze(0)
         x_s = x_s.unsqueeze(0)
         batched = False
@@ -813,7 +784,7 @@ def get_matching_time_patch(
     """
     Extract a time-aligned patch from a high-zoom tensor.
 
-    :param x_h: High-zoom tensor of shape ``(b, v, t, n, d, f)``.
+    :param x_h: High-zoom tensor of shape ``(b, v, t, n, f)``.
     :param zoom_h: Zoom level of x_h.
     :param zoom_target: Target zoom to extract.
     :param sample_configs: Sampling configuration per zoom.
@@ -827,7 +798,7 @@ def get_matching_time_patch(
     
     batched = True
 
-    if x_h.dim()<5:
+    if x_h.ndim == 4:
         x_h = x_h.unsqueeze(dim=0)
         batched = False
     
@@ -845,7 +816,7 @@ def get_matching_time_patch(
     ts_end = sample_configs[zoom_h]['n_future_ts'] - sample_configs[zoom_target]['n_future_ts']
     
     b,nv,nt,n = x_h.shape[:4]
-    c = x_h.shape[-2:]
+    c = x_h.shape[4:]
     
     if sample_configs[zoom_h]['zoom_patch_sample'] == -1 and sample_configs[zoom_target]['zoom_patch_sample'] == -1:
         # Global case: just slice the aligned time range.
@@ -969,7 +940,7 @@ def encode_zooms(
     """
     Encode zoom levels as residuals from their next-coarser zoom.
 
-    :param x_zooms: Dict mapping zoom level to tensor ``(b, v, t, n, d, f)``.
+    :param x_zooms: Dict mapping zoom level to tensor ``(b, v, t, n, f)``.
     :param sample_configs: Sampling configuration per zoom.
     :param patch_index_zooms: Patch indices per zoom.
     :return: Updated dict with residualized tensors.
@@ -984,7 +955,7 @@ def encode_zooms(
         x = x_zooms[zoom]
         x_h = x_zooms[zoom_h]
 
-        if x.ndim < 6:
+        if x.ndim == 4:
             x = x.unsqueeze(dim=0)
             x_h = x_h.unsqueeze(dim=0)
             batched = False
@@ -992,15 +963,15 @@ def encode_zooms(
             batched = True
 
         # Align higher zoom to current zoom and compute residuals.
-        bvt = x.shape[:-3]
+        bvt = x.shape[:-2]
         x_h_patch = get_matching_time_patch(x_h, zoom_h, zoom, sample_configs, patch_index_zooms)
-        x = x.view(*bvt, -1, 4**(zoom-zoom_h), *x.shape[-2:])
-        x.sub_(x_h_patch.unsqueeze(dim=-3))
+        x = x.view(*bvt, -1, 4**(zoom-zoom_h), *x.shape[-1:])
+        x.sub_(x_h_patch.unsqueeze(dim=-2))
 
         if batched:
-            x_zooms[zoom] = x.reshape(*bvt, -1, *x.shape[-2:])
+            x_zooms[zoom] = x.reshape(*bvt, -1, *x.shape[-1:])
         else:
-            x_zooms[zoom] = x.reshape(*bvt[1:], -1, *x.shape[-2:])
+            x_zooms[zoom] = x.reshape(*bvt[1:], -1, *x.shape[-1:])
 
     return x_zooms
     
@@ -1008,7 +979,7 @@ def decode_zooms(x_zooms: Dict[int, torch.Tensor], sample_configs: Dict, out_zoo
     """
     Reconstruct a target zoom by summing contributions from multiple levels.
 
-    :param x_zooms: Dict mapping zoom level to tensor ``(b, v, t, n, d, f)``.
+    :param x_zooms: Dict mapping zoom level to tensor ``(b, v, t, n, f)``.
     :param sample_configs: Sampling configuration per zoom.
     :param out_zoom: Target zoom level to decode.
     :return: Dict containing the reconstructed tensor at out_zoom.
@@ -1037,7 +1008,7 @@ def decode_zooms(x_zooms: Dict[int, torch.Tensor], sample_configs: Dict, out_zoo
         assert current_zoom is not None
         x = get_matching_time_patch(x, current_zoom, zoom, sample_configs)
         up_factor = 4 ** (zoom - current_zoom)
-        x = x.unsqueeze(-3).repeat_interleave(up_factor, dim=-3).reshape(*x.shape[:3], -1, *x.shape[-2:])
+        x = x.repeat_interleave(up_factor, dim=3)
         x = x + x_zoom
         current_zoom = zoom
 
@@ -1046,7 +1017,7 @@ def decode_zooms(x_zooms: Dict[int, torch.Tensor], sample_configs: Dict, out_zoo
     if current_zoom < out_zoom:
         x = get_matching_time_patch(x, current_zoom, out_zoom, sample_configs)
         up_factor = 4 ** (out_zoom - current_zoom)
-        x = x.unsqueeze(-3).repeat_interleave(up_factor, dim=-3).reshape(*x.shape[:3], -1, *x.shape[-2:])
+        x = x.repeat_interleave(up_factor, dim=3)
 
     if remove_batch_dim:
         return {out_zoom: x.squeeze(dim=0)}

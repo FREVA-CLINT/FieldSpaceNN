@@ -21,20 +21,6 @@ from omegaconf import ListConfig, OmegaConf, open_dict
 from .utils.helpers import load_from_state_dict
 
 
-def _variable_groups(dataset: Any) -> List[Dict[str, Any]]:
-    groups: List[Dict[str, Any]] = []
-    for name, definitions in dataset.data_dict["variables"].items():
-        if name in ("embedding", "embedding_1D"):
-            continue
-        groups.append(
-            {
-                "name": str(name),
-                "variables": [str(variable) for variable in definitions],
-            }
-        )
-    return groups
-
-
 def _mapping_value(mapping: Mapping[Any, Any], key: int) -> Any:
     if key in mapping:
         return mapping[key]
@@ -172,12 +158,12 @@ def _create_coordinate(
 
 def _variable_data_and_dimensions(
     tensor: torch.Tensor,
-    variable_index: int,
+    variable_indices: Sequence[int],
 ) -> tuple[np.ndarray, List[str]]:
-    if tensor.ndim != 7:
+    if tensor.ndim != 6:
         raise ValueError(
             "Expected latent tensors with layout "
-            "(batch, sample, variable, token_time, cell, level, feature), "
+            "(batch, sample, variable, token_time, cell, feature), "
             f"got {tuple(tensor.shape)}."
         )
 
@@ -185,10 +171,10 @@ def _variable_data_and_dimensions(
     # after level so the common layouts become (time, cell) and
     # (time, level, cell).
     data = (
-        tensor[:, :, variable_index]
+        tensor[:, :, variable_indices]
         .detach()
         .to(device="cpu")
-        .permute(0, 1, 2, 4, 3, 5)
+        .permute(0, 1, 3, 2, 4, 5)
     )
     dimensions = ["time", "sample", "token_time", "level", "cell", "feature"]
     required_dimensions = {"time", "cell"}
@@ -226,7 +212,10 @@ class LatentZarrPredictionWriter(BasePredictionWriter):
         self.config_name = config_name
         self.time_chunk = int(time_chunk)
         self.overwrite = bool(overwrite)
-        self.variable_groups = _variable_groups(dataset)
+        self.variable_channels = {
+            variable: [index for index, name in enumerate(dataset.channel_variables) if name == variable]
+            for variable in dataset.variables
+        }
         self.source_coordinates = _source_coordinates(dataset)
         self.n_times = len(self.source_coordinates["time"])
         self.reference_zoom = int(self.source_coordinates["reference_zoom"])
@@ -298,7 +287,7 @@ class LatentZarrPredictionWriter(BasePredictionWriter):
                 "checkpoint": str(self.checkpoint),
                 "config_dir": str(self.config_dir),
                 "config_name": self.config_name,
-                "variable_groups": self.variable_groups,
+                "variables": list(self.variable_channels),
                 "test_split": self.test_split,
                 "healpix_nested": True,
                 "healpix_zoom": zoom,
@@ -354,7 +343,6 @@ class LatentZarrPredictionWriter(BasePredictionWriter):
         self,
         zoom: int,
         variable: str,
-        variable_group: str,
         data: np.ndarray,
         dimensions: Sequence[str],
     ) -> Any:
@@ -384,7 +372,6 @@ class LatentZarrPredictionWriter(BasePredictionWriter):
             attrs={
                 "representation": "autoencoder_latent",
                 "source_variable": variable,
-                "variable_group": variable_group,
                 "coordinates": "time cell" + (" level" if "level" in dimensions else ""),
             },
         )
@@ -417,53 +404,30 @@ class LatentZarrPredictionWriter(BasePredictionWriter):
             return
         if prediction is None or "output" not in prediction:
             raise ValueError(f"Prediction batch {batch_idx} has no `output` entry.")
-        output_groups = prediction["output"]
-        if not isinstance(output_groups, (list, tuple)):
-            raise TypeError("Prediction `output` must be a list of latent variable groups.")
-        if len(output_groups) != len(self.variable_groups):
-            raise ValueError(
-                "Latent group count does not match configured variable groups: "
-                f"latents={len(output_groups)}, variables={len(self.variable_groups)}."
-            )
-
-        first_group = next((group for group in output_groups if group), None)
-        if first_group is None:
-            raise ValueError(f"Prediction batch {batch_idx} contains no latent tensors.")
-        first_zoom = int(next(iter(first_group)))
-        batch_size = int(_zoom_tensor(first_group, first_zoom).shape[0])
+        output = prediction["output"]
+        if not output:
+            raise ValueError(f"Prediction batch {batch_idx} contains no latent tensors")
+        batch_size = next(iter(output.values())).shape[0]
         time_indices = self._batch_time_indices(batch_indices)
         if len(time_indices) != batch_size:
-            raise ValueError(
-                f"Time index count {len(time_indices)} does not match latent batch size {batch_size}."
-            )
+            raise ValueError("Time index count must match the latent batch size")
 
-        for output_group, variable_group in zip(output_groups, self.variable_groups):
-            if not output_group:
-                continue
-            variables = variable_group["variables"]
-            for zoom_key in output_group:
-                zoom = int(zoom_key)
-                tensor = _zoom_tensor(output_group, zoom)
-                if int(tensor.shape[0]) != batch_size:
-                    raise ValueError(f"Batch size differs between latent groups at zoom {zoom}.")
-                if int(tensor.shape[2]) != len(variables):
-                    raise ValueError(
-                        f"Group {variable_group['name']} at zoom {zoom} contains "
-                        f"{tensor.shape[2]} variables, expected {len(variables)}: {variables}."
-                    )
-                self._ensure_zoom_store(zoom, tensor)
-                for variable_index, variable in enumerate(variables):
-                    data, dimensions = _variable_data_and_dimensions(tensor, variable_index)
-                    array = self._ensure_variable_array(
-                        zoom=zoom,
-                        variable=variable,
-                        variable_group=variable_group["name"],
-                        data=data,
-                        dimensions=dimensions,
-                    )
-                    self._write_time_rows(array, time_indices, data)
-
-                self.written_times[zoom][time_indices] = True
+        for zoom_key, tensor in output.items():
+            zoom = int(zoom_key)
+            if tensor.shape[0] != batch_size:
+                raise ValueError(f"Inconsistent latent batch size at zoom {zoom}")
+            channels = self.variable_channels
+            if tensor.shape[2] != sum(map(len, channels.values())):
+                channels = {f"latent_{index}": [index] for index in range(tensor.shape[2])}
+                if self.arrays and channels != self.variable_channels:
+                    raise ValueError(f"Latent variable count changed at zoom {zoom}")
+                self.variable_channels = channels
+            self._ensure_zoom_store(zoom, tensor)
+            for variable, indices in channels.items():
+                data, dimensions = _variable_data_and_dimensions(tensor, indices)
+                array = self._ensure_variable_array(zoom, variable, data, dimensions)
+                self._write_time_rows(array, time_indices, data)
+            self.written_times[zoom][time_indices] = True
 
     def finalize(self) -> None:
         if self.finalized:
@@ -471,11 +435,7 @@ class LatentZarrPredictionWriter(BasePredictionWriter):
         if not self.arrays:
             raise ValueError("Streaming prediction created no latent variable arrays.")
 
-        expected_variables = {
-            variable
-            for group in self.variable_groups
-            for variable in group["variables"]
-        }
+        expected_variables = set(self.variable_channels)
         for zoom in self.zoom_stores:
             missing_times = np.flatnonzero(~self.written_times[zoom])
             if len(missing_times):

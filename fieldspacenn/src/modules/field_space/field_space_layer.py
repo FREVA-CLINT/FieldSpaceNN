@@ -15,7 +15,6 @@ from .field_space_base import (
     Tokenizer,
     align_time_embeddings_to_tokens,
     add_time_overlap_from_neighbor_patches,
-    add_depth_overlap_from_neighbor_patches,
 )
 from ..embedding.embedder import get_embedder
 
@@ -68,64 +67,6 @@ def _normalize_axis_values(
     return {key: value for key in keys}
 
 
-def _normalize_group_values(value: Any, n_groups: int, name: str) -> List[Any]:
-    if isinstance(value, Mapping):
-        normalized = {int(key): item for key, item in value.items()}
-        expected = list(range(n_groups))
-        if sorted(normalized) != expected:
-            raise ValueError(
-                f"{name} group keys must be {expected}, got {sorted(normalized)}"
-            )
-        return [normalized[index] for index in expected]
-    if _is_sequence_value(value):
-        values = list(value)
-        if len(values) != n_groups:
-            raise ValueError(f"{name} must have length {n_groups}, got {len(values)}")
-        return values
-    return [value] * n_groups
-
-
-def _collapse_shared_value(value: Any, n_groups: int, name: str) -> Any:
-    if not _is_sequence_value(value) and not isinstance(value, Mapping):
-        return value
-    values = _normalize_group_values(value, n_groups, name)
-    if not values:
-        raise ValueError(f"{name} cannot be empty")
-    first = values[0]
-    if any(item != first for item in values[1:]):
-        raise ValueError(
-            f"{name} must be constant across groups; got {values}"
-        )
-    return first
-
-
-def _normalize_ext_rank_depth(
-    value: Any,
-    n_groups: int,
-    zooms: Sequence[int],
-    name: str = "rank_depth",
-) -> List[Dict[int, Any]]:
-    if not _is_sequence_value(value) and not isinstance(value, Mapping):
-        per_zoom = _normalize_axis_values(value, zooms, name)
-        return [dict(per_zoom) for _ in range(n_groups)]
-    if isinstance(value, Mapping):
-        group_values = _normalize_group_values(value, n_groups, name)
-    else:
-        values = list(value)
-        if not any(
-            _is_sequence_value(item) or isinstance(item, Mapping)
-            for item in values
-        ):
-            raise ValueError(
-                f"Ext {name} must be a scalar or nested group-by-zoom values"
-            )
-        group_values = _normalize_group_values(values, n_groups, name)
-    return [
-        _normalize_axis_values(group_value, zooms, f"{name}[{group_index}]")
-        for group_index, group_value in enumerate(group_values)
-    ]
-
-
 def _validate_numeric_leaves(
     value: Any,
     name: str,
@@ -167,27 +108,19 @@ class FieldSpaceLayerConfig:
         out_zooms: Optional[List[int]] = None,
         token_overlap_space: bool = False,
         token_overlap_time: bool = False,
-        token_overlap_depth: bool = False,
         rank_space: Optional[int] = None,
         rank_time: Optional[int] = None,
         n_rank_time: Optional[int] = None,
-        rank_depth: Optional[int] = None,
-        n_rank_depth: Optional[int] = None,
         rank_variables: Optional[int] = None,
         rank_embedding: Optional[int] = None,
         n_times: int = 1,
         n_rank_space: Optional[int] = None,
-        n_depths: Optional[int] = None,
         in_token_len_time: int = 1,
-        in_token_len_depth: int = 1,
         out_token_len_time: int = 1,
-        out_token_len_depth: int = 1,
-        n_groups_variables: Optional[List[int]] = None,
-        n_groups_depths: Optional[List[int]] = None,
-        initialize_indexed_variables_with_same_values: Optional[List[bool]] = None,
-        initialize_indexed_depths_with_same_values: Optional[List[bool]] = None,
-        initialize_indexed_space_with_same_values: Optional[List[bool]] = None,
-        n_groups_variables_out: Optional[List[int]] = None,
+        n_variables: Optional[int] = None,
+        initialize_indexed_variables_with_same_values: Optional[bool] = None,
+        initialize_indexed_space_with_same_values: Optional[bool] = None,
+        n_variables_out: Optional[int] = None,
         update: Optional[Literal["shift", "shift_scale"]] = None,
         residual: Optional[bool] = None,
         residual_gamma: Optional[bool] = None,
@@ -217,28 +150,21 @@ class FieldSpaceLayerConfig:
         :param out_zooms: Optional output zoom levels.
         :param token_overlap_space: Whether to overlap space tokens.
         :param token_overlap_time: Whether to overlap time tokens.
-        :param token_overlap_depth: Whether to overlap depth tokens.
         :param rank_space: Optional rank for space.
         :param rank_time: Optional rank for time.
         :param n_rank_time: Optional indexed-tensor rank for time.
-        :param rank_depth: Optional rank for depth.
-        :param n_rank_depth: Optional indexed-tensor rank for depth.
         :param rank_embedding: Optional dynamic embedding-factor rank for the
             field-space linear or MLP layers.
         :param n_rank_space: Optional indexed-tensor rank for space.
         :param in_token_len_time: Input token length along time.
-        :param in_token_len_depth: Input token length along depth.
         :param out_token_len_time: Output token length along time.
-        :param out_token_len_depth: Output token length along depth.
-        :param n_groups_variables: Optional layer-local variable-group layout.
-        :param n_groups_depths: Optional layer-local depth count per group.
+        :param n_variables: Optional layer-local number of variable channels.
         :param initialize_indexed_variables_with_same_values: Optional layer-local flags
             controlling identical initialization of variable-indexed parameter rows.
-        :param initialize_indexed_depths_with_same_values: Optional layer-local flags
-            controlling identical initialization of depth-indexed parameter rows.
+
         :param initialize_indexed_space_with_same_values: Optional layer-local flags
             controlling identical initialization of space-indexed parameter rows.
-        :param n_groups_variables_out: Optional number of output variables per group.
+        :param n_variables_out: Optional number of output variable channels.
         :param update: Attention-style update mode. ``"shift"`` applies a learned
             residual shift and ``"shift_scale"`` applies learned scale and shift
             updates. Both modes use near-zero output and residual gammas.
@@ -258,9 +184,9 @@ class FieldSpaceLayerConfig:
         :param emb_modulation_mode: How embeddings modulate tokenized inputs.
         :param layer_norm: Whether to normalize tokenized inputs before projection.
         :param use_indexed_emb_layer: Whether embedding projections use indexed
-            variable/time/space/depth parameters.
+            variable/time/space parameters.
         :param use_indexed_layer_norm: Whether layer-norm affine parameters use
-            indexed variable/time/space/depth parameters.
+            indexed variable/time/space parameters.
         :param use_ranks_emb_layer: Whether embedding projections use configured ranks.
         :param type: Layer type ("linear" or "mlp").
         :param block_type: Field-space implementation (``legacy`` or ``ext``).
@@ -273,27 +199,19 @@ class FieldSpaceLayerConfig:
         self.out_zooms: Optional[List[int]]
         self.token_overlap_space: bool
         self.token_overlap_time: bool
-        self.token_overlap_depth: bool
         self.rank_space: Optional[int]
         self.rank_time: Optional[int]
         self.n_rank_time: Optional[int]
-        self.rank_depth: Optional[int]
-        self.n_rank_depth: Optional[int]
         self.rank_variables: Optional[int]
         self.rank_embedding: Optional[int]
         self.n_times: int
         self.n_rank_space: Optional[int]
-        self.n_depths: Optional[int]
         self.in_token_len_time: int
-        self.in_token_len_depth: int
         self.out_token_len_time: int
-        self.out_token_len_depth: int
-        self.n_groups_variables: Optional[List[int]]
-        self.n_groups_depths: Optional[List[int]]
-        self.initialize_indexed_variables_with_same_values: Optional[List[bool]]
-        self.initialize_indexed_depths_with_same_values: Optional[List[bool]]
-        self.initialize_indexed_space_with_same_values: Optional[List[bool]]
-        self.n_groups_variables_out: Optional[List[int]]
+        self.n_variables: Optional[int]
+        self.initialize_indexed_variables_with_same_values: Optional[bool]
+        self.initialize_indexed_space_with_same_values: Optional[bool]
+        self.n_variables_out: Optional[int]
         self.update: Optional[Literal["shift", "shift_scale"]]
         self.residual: Optional[bool]
         self.residual_gamma: Optional[bool]
@@ -332,8 +250,8 @@ class FieldSpaceLayerConfig:
         if hidden_dim_mixed < 0:
             raise ValueError("hidden_dim_mixed must be non-negative")
         _validate_numeric_leaves(
-            n_groups_variables_out,
-            "n_groups_variables_out",
+            n_variables_out,
+            "n_variables_out",
             allow_none=True,
             minimum=1,
         )
@@ -360,18 +278,6 @@ class FieldSpaceLayerConfig:
             "n_rank_time",
             allow_none=True,
             minimum=0,
-        )
-        _validate_numeric_leaves(
-            n_rank_depth,
-            "n_rank_depth",
-            allow_none=True,
-            minimum=0,
-        )
-        _validate_numeric_leaves(
-            n_depths,
-            "n_depths",
-            allow_none=True,
-            minimum=1,
         )
         if block_type == "ext" and (
             hidden_dim is None or int(hidden_dim) <= 0
@@ -404,11 +310,9 @@ class FieldSpaceLayerModule(nn.Module):
                  in_zooms: List[int],
                  target_zooms: List[int],
                  field_zoom: int,
-                 n_groups_variables: List[int] = [1],
-                 n_groups_variables_out: Optional[List[int]] = None,
-                 n_groups_depths: Optional[List[int]] = None,
+                 n_variables: int = 1,
+                 n_variables_out: Optional[int] = None,
                  initialize_indexed_variables_with_same_values: Union[List[bool], bool] = True,
-                 initialize_indexed_depths_with_same_values: Union[List[bool], bool] = True,
                  initialize_indexed_space_with_same_values: Union[List[bool], bool] = True,
                  embed_confs: Optional[Dict[str, Any]] = None,
                  embed_confs_factor: Optional[Dict[str, Any]] = None,
@@ -420,32 +324,10 @@ class FieldSpaceLayerModule(nn.Module):
                  use_ranks_emb_layer: bool = True,
                  rank_embedding: Optional[int] = None,
                  **kwargs: Any):
-        """
-        Initialize a field-space layer module with per-group blocks.
-
-        :param grid_layers: Mapping from zoom string to grid layer.
-        :param x_zooms: Zoom levels present in inputs.
-        :param in_zooms: Input zoom levels.
-        :param target_zooms: Target zoom levels.
-        :param field_zoom: Zoom level used for tokenization.
-        :param n_groups_variables: Number of variable groups.
-        :param n_groups_variables_out: Optional number of output variables per group.
-        :param kwargs: Additional keyword arguments for block construction.
-        :return: None.
-        """
         super().__init__()
-        self.blocks: nn.ModuleList = nn.ModuleList()
-        n_groups = len(n_groups_variables)
-        self.n_groups_variables_out = [
-            int(value) for value in _normalize_group_values(
-                n_groups_variables if n_groups_variables_out is None
-                else n_groups_variables_out,
-                n_groups,
-                "n_groups_variables_out",
-            )
-        ]
-        if any(value <= 0 for value in self.n_groups_variables_out):
-            raise ValueError("n_groups_variables_out must contain positive values")
+        self.n_variables_out = n_variables if n_variables_out is None else n_variables_out
+        if n_variables <= 0 or self.n_variables_out <= 0:
+            raise ValueError("Field-space variable counts must be positive")
         embed_confs = {} if embed_confs is None else embed_confs
         embed_confs_factor = (
             {} if embed_confs_factor is None else embed_confs_factor
@@ -465,48 +347,6 @@ class FieldSpaceLayerModule(nn.Module):
             "target_features",
         )
         layer_zooms = list(dict.fromkeys([*in_zooms, *target_zooms]))
-
-        in_token_len_depth = _normalize_group_values(
-            kwargs.get("in_token_len_depth", 1),
-            n_groups,
-            "in_token_len_depth",
-        )
-        out_token_len_depth = _normalize_group_values(
-            kwargs.get("out_token_len_depth", 1),
-            n_groups,
-            "out_token_len_depth",
-        )
-        token_overlap_depth = _normalize_group_values(
-            kwargs.get("token_overlap_depth", False),
-            n_groups,
-            "token_overlap_depth",
-        )
-        n_groups_depths = _normalize_group_values(
-            1 if n_groups_depths is None else n_groups_depths,
-            n_groups,
-            "n_groups_depths",
-        )
-        n_depths = _normalize_group_values(
-            n_groups_depths if kwargs.get("n_depths") is None
-            else kwargs["n_depths"],
-            n_groups,
-            "n_depths",
-        )
-        initialize_indexed_depths_with_same_values = _normalize_group_values(
-            initialize_indexed_depths_with_same_values,
-            n_groups,
-            "initialize_indexed_depths_with_same_values",
-        )
-        initialize_indexed_variables_with_same_values = bool(_collapse_shared_value(
-            initialize_indexed_variables_with_same_values,
-            n_groups,
-            "initialize_indexed_variables_with_same_values",
-        ))
-        initialize_indexed_space_with_same_values = bool(_collapse_shared_value(
-            initialize_indexed_space_with_same_values,
-            n_groups,
-            "initialize_indexed_space_with_same_values",
-        ))
 
         input_zoom_field = int(embed_confs.get("input_zoom", min(in_zooms)))
         zoom_key = str(input_zoom_field)
@@ -544,17 +384,9 @@ class FieldSpaceLayerModule(nn.Module):
                 embed_dim_override=int(rank_embedding),
                 expand_variable_dim=False,
             )
-        hidden_dim_shared = _collapse_shared_value(
-            kwargs.get("hidden_dim"),
-            n_groups,
-            "hidden_dim",
-        )
+        hidden_dim_shared = kwargs.get("hidden_dim")
         hidden_dim_mixed_shared = int(
-            _collapse_shared_value(
-                kwargs.get("hidden_dim_mixed", 0),
-                n_groups,
-                "hidden_dim_mixed",
-            )
+            kwargs.get("hidden_dim_mixed", 0)
         )
 
         if block_type == "ext":
@@ -602,70 +434,17 @@ class FieldSpaceLayerModule(nn.Module):
                 layer_zooms,
                 "n_rank_time",
             )
-            rank_depth = _normalize_ext_rank_depth(
-                kwargs.get("rank_depth"),
-                n_groups,
-                layer_zooms,
-            )
-            n_rank_depth = _normalize_ext_rank_depth(
-                kwargs.get("n_rank_depth"),
-                n_groups,
-                layer_zooms,
-                name="n_rank_depth",
-            )
             in_features = in_features_by_zoom
             target_features = target_features_by_zoom
         else:
-            in_token_len_time = _collapse_shared_value(
-                kwargs.get("in_token_len_time", 1),
-                n_groups,
-                "in_token_len_time",
-            )
-            out_token_len_time = _collapse_shared_value(
-                kwargs.get("out_token_len_time", 1),
-                n_groups,
-                "out_token_len_time",
-            )
-            rank_space = _collapse_shared_value(
-                kwargs.get("rank_space"),
-                n_groups,
-                "rank_space",
-            )
-            rank_time = _collapse_shared_value(
-                kwargs.get("rank_time"),
-                n_groups,
-                "rank_time",
-            )
-            rank_variables = _collapse_shared_value(
-                kwargs.get("rank_variables"),
-                n_groups,
-                "rank_variables",
-            )
-            n_times = _collapse_shared_value(
-                kwargs.get("n_times", 1),
-                n_groups,
-                "n_times",
-            )
-            n_rank_space = _collapse_shared_value(
-                kwargs.get("n_rank_space"),
-                n_groups,
-                "n_rank_space",
-            )
-            n_rank_time = _collapse_shared_value(
-                kwargs.get("n_rank_time"),
-                n_groups,
-                "n_rank_time",
-            )
-            rank_depth = _normalize_group_values(
-                kwargs.get("rank_depth"),
-                n_groups,
-                "rank_depth",
-            )
-            n_rank_depth = _normalize_group_values(
-                kwargs.get("n_rank_depth"),
-                n_groups,
-                "n_rank_depth",
-            )
+            in_token_len_time = kwargs.get("in_token_len_time", 1)
+            out_token_len_time = kwargs.get("out_token_len_time", 1)
+            rank_space = kwargs.get("rank_space")
+            rank_time = kwargs.get("rank_time")
+            rank_variables = kwargs.get("rank_variables")
+            n_times = kwargs.get("n_times", 1)
+            n_rank_space = kwargs.get("n_rank_space")
+            n_rank_time = kwargs.get("n_rank_time")
             in_features = [
                 in_features_by_zoom[int(zoom)] for zoom in x_zooms
             ]
@@ -674,63 +453,19 @@ class FieldSpaceLayerModule(nn.Module):
             ]
 
         shared_values = {
-            "update": _collapse_shared_value(
-                kwargs.get("update"),
-                n_groups,
-                "update",
-            ),
-            "token_overlap_space": _collapse_shared_value(
-                kwargs.get("token_overlap_space", False),
-                n_groups,
-                "token_overlap_space",
-            ),
-            "token_overlap_time": _collapse_shared_value(
-                kwargs.get("token_overlap_time", False),
-                n_groups,
-                "token_overlap_time",
-            ),
-            "residual": _collapse_shared_value(
-                kwargs.get("residual"),
-                n_groups,
-                "residual",
-            ),
-            "residual_gamma": _collapse_shared_value(
-                kwargs.get("residual_gamma"),
-                n_groups,
-                "residual_gamma",
-            ),
-            "type": _collapse_shared_value(
-                kwargs.get("type", "linear"),
-                n_groups,
-                "type",
-            ),
-            "mult": _collapse_shared_value(
-                kwargs.get("mult", 2),
-                n_groups,
-                "mult",
-            ),
+            "update": kwargs.get("update"),
+            "token_overlap_space": kwargs.get("token_overlap_space", False),
+            "token_overlap_time": kwargs.get("token_overlap_time", False),
+            "residual": kwargs.get("residual"),
+            "residual_gamma": kwargs.get("residual_gamma"),
+            "type": kwargs.get("type", "linear"),
+            "mult": kwargs.get("mult", 2),
             "hidden_dim": hidden_dim_shared,
             "hidden_dim_mixed": hidden_dim_mixed_shared,
-            "use_indexed_input": bool(_collapse_shared_value(
-                kwargs.get("use_indexed_input", False),
-                n_groups,
-                "use_indexed_input",
-            )),
-            "use_indexed_output": bool(_collapse_shared_value(
-                kwargs.get("use_indexed_output", False),
-                n_groups,
-                "use_indexed_output",
-            )),
-            "use_indexed_mlp": bool(_collapse_shared_value(
-                kwargs.get("use_indexed_mlp", False),
-                n_groups,
-                "use_indexed_mlp",
-            )),
-            "fac_mode": _collapse_shared_value(
-                kwargs.get("fac_mode", "Tucker"),
-                n_groups,
-                "fac_mode",
-            ),
+            "use_indexed_input": bool(kwargs.get("use_indexed_input", False)),
+            "use_indexed_output": bool(kwargs.get("use_indexed_output", False)),
+            "use_indexed_mlp": bool(kwargs.get("use_indexed_mlp", False)),
+            "fac_mode": kwargs.get("fac_mode", "Tucker"),
             "embed_confs": embed_confs,
             "embed_confs_factor": embed_confs_factor,
             "embedder": shared_embedder,
@@ -754,92 +489,52 @@ class FieldSpaceLayerModule(nn.Module):
                     "Field-space layers require a positive hidden_dim when "
                     "hidden_dim_mixed > 0"
                 )
-            invalid_groups = [
-                group_index
-                for group_index, n_variables in enumerate(n_groups_variables)
-                if int(n_variables) <= 1
-            ]
-            if invalid_groups:
-                raise ValueError(
-                    "hidden_dim_mixed > 0 requires n_variables > 1 for every "
-                    f"active group; invalid groups={invalid_groups}"
-                )
+            if n_variables <= 1:
+                raise ValueError("hidden_dim_mixed > 0 requires n_variables > 1")
 
-        for i in range(n_groups):
-            block_kwargs = kwargs.copy()
-            block_kwargs["n_variables"] = n_groups_variables[i]
-            block_kwargs["n_variables_out"] = (
-                None
-                if n_groups_variables_out is None
-                else self.n_groups_variables_out[i]
-            )
-            block_kwargs['in_features'] = in_features
-            block_kwargs['target_features'] = target_features
-            block_kwargs["in_token_len_depth"] = in_token_len_depth[i]
-            block_kwargs["out_token_len_depth"] = out_token_len_depth[i]
-            block_kwargs["token_overlap_depth"] = token_overlap_depth[i]
-            block_kwargs["in_token_len_time"] = in_token_len_time
-            block_kwargs["out_token_len_time"] = out_token_len_time
-            block_kwargs["rank_space"] = rank_space
-            block_kwargs["rank_time"] = rank_time
-            block_kwargs["rank_depth"] = rank_depth[i]
-            block_kwargs["rank_variables"] = rank_variables
-            block_kwargs["n_times"] = n_times
-            block_kwargs["n_rank_space"] = n_rank_space
-            block_kwargs["n_rank_time"] = n_rank_time
-            block_kwargs["n_depths"] = n_depths[i]
-            block_kwargs["n_rank_depth"] = n_rank_depth[i]
-            block_kwargs["initialize_indexed_depths_with_same_values"] = bool(
-                initialize_indexed_depths_with_same_values[i]
-            )
-            block_kwargs.update(shared_values)
+        block_kwargs = kwargs.copy()
+        block_kwargs["n_variables"] = n_variables
+        block_kwargs["n_variables_out"] = (
+            n_variables_out
+        )
+        block_kwargs['in_features'] = in_features
+        block_kwargs['target_features'] = target_features
+        block_kwargs["in_token_len_time"] = in_token_len_time
+        block_kwargs["out_token_len_time"] = out_token_len_time
+        block_kwargs["rank_space"] = rank_space
+        block_kwargs["rank_time"] = rank_time
+        block_kwargs["rank_variables"] = rank_variables
+        block_kwargs["n_times"] = n_times
+        block_kwargs["n_rank_space"] = n_rank_space
+        block_kwargs["n_rank_time"] = n_rank_time
+        block_kwargs.update(shared_values)
 
-            block_class = (
-                ExtFieldSpaceLayerBlock
-                if block_type == "ext"
-                else FieldSpaceLayerBlock
-            )
-            block = block_class(
-                grid_layers=grid_layers,
-                x_zooms=x_zooms,
-                in_zooms=in_zooms,
-                target_zooms=target_zooms,
-                field_zoom=field_zoom,
-                **block_kwargs
-            )
-            self.out_zooms: Optional[List[int]] = block.out_zooms
-            self.out_features: List[int] = block.out_features
-            self.blocks.append(block)
+        block_class = (
+            ExtFieldSpaceLayerBlock
+            if block_type == "ext"
+            else FieldSpaceLayerBlock
+        )
+        block = block_class(
+            grid_layers=grid_layers,
+            x_zooms=x_zooms,
+            in_zooms=in_zooms,
+            target_zooms=target_zooms,
+            field_zoom=field_zoom,
+            **block_kwargs
+        )
+        self.out_zooms: Optional[List[int]] = block.out_zooms
+        self.out_features: List[int] = block.out_features
+        self.block = block
+
 
     def forward(
         self,
-        x_zooms_groups: List[Dict[int, torch.Tensor]],
-        emb_groups: Optional[List[Optional[Dict[str, Any]]]] = None,
+        x_zooms: Dict[int, torch.Tensor],
+        emb: Optional[Dict[str, Any]] = None,
         sample_configs: Dict[str, Any] = {},
-        **kwargs: Any
-    ) -> List[Dict[int, torch.Tensor]]:
-        """
-        Apply field-space blocks to each group.
-
-        :param x_zooms_groups: List of zoom-to-tensor mappings shaped like
-            ``(b, v, t, n, d, f)``.
-        :param emb_groups: Optional list of embedding dictionaries per group.
-        :param sample_configs: Sampling configuration dictionary.
-        :param kwargs: Additional keyword arguments forwarded to blocks.
-        :return: List of output zoom mappings with tensors shaped like ``(b, v, t, n, d, f)``.
-        """
-        if emb_groups is None:
-            emb_groups = [None] * len(x_zooms_groups)
-
-        output_groups = []
-        for i, block in enumerate(self.blocks):
-            output_groups.append(block(
-                x_zooms=x_zooms_groups[i],
-                emb=emb_groups[i],
-                sample_configs=sample_configs,
-                **kwargs
-            ))
-        return output_groups
+        **kwargs: Any,
+    ) -> Dict[int, torch.Tensor]:
+        return self.block(x_zooms=x_zooms, emb=emb, sample_configs=sample_configs, **kwargs)
 
 
 class FieldSpaceLayerBlock(nn.Module):
@@ -856,22 +551,16 @@ class FieldSpaceLayerBlock(nn.Module):
         target_features: Union[List[int], int] = [1],
         type: str = 'linear',
         in_token_len_time: int = 1,
-        in_token_len_depth: int = 1,
         out_token_len_time: int = 1,
-        out_token_len_depth: int = 1,
         token_overlap_space: bool = False,
         token_overlap_time: bool = False,
-        token_overlap_depth: bool = False,
         rank_space: Optional[int] = None,
         rank_time: Optional[int] = None,
         n_rank_time: Optional[int] = None,
-        rank_depth: Optional[int] = None,
-        n_rank_depth: Optional[int] = None,
         rank_variables: Optional[int] = None,
         rank_embedding: Optional[int] = None,
         n_times: int = 1,
         n_rank_space: Optional[int] = None,
-        n_depths: Optional[int] = None,
         mult: int = 2,
         hidden_dim: int = None,
         hidden_dim_mixed: int = 0,
@@ -879,7 +568,6 @@ class FieldSpaceLayerBlock(nn.Module):
         use_indexed_output: bool = False,
         use_indexed_mlp: bool = False,
         initialize_indexed_variables_with_same_values: bool = True,
-        initialize_indexed_depths_with_same_values: bool = True,
         initialize_indexed_space_with_same_values: bool = True,
         embed_confs: Optional[Dict[str, Any]] = None,
         embed_confs_factor: Optional[Dict[str, Any]] = None,
@@ -912,19 +600,14 @@ class FieldSpaceLayerBlock(nn.Module):
         :param target_features: Target feature counts per zoom.
         :param type: Layer type ("linear" or "mlp").
         :param in_token_len_time: Input token length along time.
-        :param in_token_len_depth: Input token length along depth.
         :param out_token_len_time: Output token length along time.
-        :param out_token_len_depth: Output token length along depth.
         :param token_overlap_space: Whether to overlap space tokens.
         :param token_overlap_time: Whether to overlap time tokens.
-        :param token_overlap_depth: Whether to overlap depth tokens.
         :param rank_space: Optional rank for space.
         :param rank_time: Optional rank for time.
         :param n_rank_time: Optional indexed-tensor rank for time.
-        :param rank_depth: Optional rank for depth.
         :param rank_embedding: Optional dynamic embedding-factor rank for the
             field-space linear or MLP layers.
-        :param n_rank_depth: Optional indexed-tensor rank for depth.
         :param n_rank_space: Optional indexed-tensor rank for space.
         :param mult: MLP multiplier when using non-linear type.
         :param hidden_dim: Optional explicit hidden dimension for MLP.
@@ -949,7 +632,6 @@ class FieldSpaceLayerBlock(nn.Module):
         self.use_indexed_layer_norm = bool(use_indexed_layer_norm)
         self.use_ranks_emb_layer = bool(use_ranks_emb_layer)
         self.initialize_indexed_variables_with_same_values = bool(initialize_indexed_variables_with_same_values)
-        self.initialize_indexed_depths_with_same_values = bool(initialize_indexed_depths_with_same_values)
         self.initialize_indexed_space_with_same_values = bool(initialize_indexed_space_with_same_values)
         self.hidden_dim_mixed = int(hidden_dim_mixed)
         if self.hidden_dim_mixed < 0:
@@ -974,10 +656,6 @@ class FieldSpaceLayerBlock(nn.Module):
         self.n_rank_time = (
             None if n_rank_time is None else int(n_rank_time)
         )
-        self.n_rank_depth = (
-            None if n_rank_depth is None else int(n_rank_depth)
-        )
-        self.n_depths = 1 if n_depths is None else int(n_depths)
         if self.rank_variables is not None and self.rank_variables < 0:
             raise ValueError("rank_variables must be non-negative")
         if self.n_times <= 0:
@@ -986,10 +664,6 @@ class FieldSpaceLayerBlock(nn.Module):
             raise ValueError("n_rank_space must be non-negative")
         if self.n_rank_time is not None and self.n_rank_time < 0:
             raise ValueError("n_rank_time must be non-negative")
-        if self.n_rank_depth is not None and self.n_rank_depth < 0:
-            raise ValueError("n_rank_depth must be non-negative")
-        if self.n_depths <= 0:
-            raise ValueError("n_depths must be positive")
         self.hidden_dim = (
             None if hidden_dim is None else int(hidden_dim)
         )
@@ -1030,7 +704,6 @@ class FieldSpaceLayerBlock(nn.Module):
             target_features = [target_features] * len(target_zooms)
         self.token_overlap_space: bool = token_overlap_space
         self.token_overlap_time: bool = token_overlap_time
-        self.token_overlap_depth: bool = token_overlap_depth
         if update not in {None, "shift", "shift_scale"}:
             raise ValueError("update must be either 'shift' or 'shift_scale'")
         self.update = update
@@ -1046,25 +719,6 @@ class FieldSpaceLayerBlock(nn.Module):
         self.in_zooms: List[int] = in_zooms
         self.field_zoom: int = int(field_zoom)
         self.in_token_len_time = int(in_token_len_time)
-        self.in_token_len_depth = int(in_token_len_depth)
-        self.out_token_len_depth = int(out_token_len_depth)
-        if self.in_token_len_depth <= 0:
-            raise ValueError("in_token_len_depth must be positive")
-        if self.out_token_len_depth <= 0:
-            raise ValueError("out_token_len_depth must be positive")
-        uses_indexed_parameters = (
-            self.use_indexed_input
-            or self.use_indexed_output
-            or (self.type == "mlp" and self.use_indexed_mlp)
-        )
-        if (
-            uses_indexed_parameters
-            and self.n_depths % self.in_token_len_depth != 0
-        ):
-            raise ValueError(
-                "n_depths must be divisible by in_token_len_depth when "
-                "indexed parameters are enabled"
-            )
         self.n_channels_in: Dict[int, int] = {}
 
         self.in_features_dict: Dict[int, int] = dict(zip(x_zooms, in_features))
@@ -1079,14 +733,12 @@ class FieldSpaceLayerBlock(nn.Module):
                                    field_zoom,
                                    grid_layers=grid_layers,
                                    overlap_thickness=int(self.token_overlap_space),
-                                   token_len_time=in_token_len_time,
-                                   token_len_depth=in_token_len_depth)
+                                   token_len_time=in_token_len_time)
 
         tokenizer_out = Tokenizer(target_zooms, 
                                   field_zoom,
                                   grid_layers=grid_layers,
-                                  token_len_time=out_token_len_time,
-                                  token_len_depth=out_token_len_depth)
+                                  token_len_time=out_token_len_time)
 
         n_in_features_zooms, _ = self.tokenizer.get_features()
         n_out_features_zooms, _ = tokenizer_out.get_features()
@@ -1107,12 +759,11 @@ class FieldSpaceLayerBlock(nn.Module):
         in_features_full = [
             in_token_len_time + 2 * int(self.token_overlap_time),
             in_features_space,
-            in_token_len_depth + 2 * int(self.token_overlap_depth),
             1
         ]
-        out_features_full = [out_token_len_time, out_features_space, out_token_len_depth, 1]
+        out_features_full = [out_token_len_time, out_features_space,  1]
 
-        ranks = [rank_time, rank_space, rank_depth, None, None]
+        ranks = [rank_time, rank_space,  None, None]
         indexed_dims_input = self._build_indexed_dims(
             self.use_indexed_input,
             preserve_variable_default=True,
@@ -1156,11 +807,6 @@ class FieldSpaceLayerBlock(nn.Module):
             self.field_zoom,
             grid_layers=grid_layers,
             token_len_time=1,
-            token_len_depth=(
-                self.in_token_len_depth
-                if embedder and embedder.has_depth()
-                else 1
-            ),
             overlap_thickness=int(
                 embed_confs.get("token_overlap_space", False)
             ),
@@ -1184,7 +830,6 @@ class FieldSpaceLayerBlock(nn.Module):
         pre_shape = [
             self.in_token_len_time,
             in_features_space,
-            self.in_token_len_depth,
             1,
         ]
         pre_shape[1] = (
@@ -1198,7 +843,6 @@ class FieldSpaceLayerBlock(nn.Module):
             preserve_variable_default=False,
             initialize_indexed_variables_with_same_values=self.initialize_indexed_variables_with_same_values,
             shared_indexed_times=False,
-            initialize_indexed_depths_with_same_values=self.initialize_indexed_depths_with_same_values,
             initialize_indexed_space_with_same_values=self.initialize_indexed_space_with_same_values,
         )
         indexed_dims_norm = self._build_indexed_dims(
@@ -1206,7 +850,6 @@ class FieldSpaceLayerBlock(nn.Module):
             preserve_variable_default=False,
             initialize_indexed_variables_with_same_values=self.initialize_indexed_variables_with_same_values,
             shared_indexed_times=False,
-            initialize_indexed_depths_with_same_values=self.initialize_indexed_depths_with_same_values,
             initialize_indexed_space_with_same_values=self.initialize_indexed_space_with_same_values,
         )
         self.pre_layer = LinEmbLayer(
@@ -1279,9 +922,9 @@ class FieldSpaceLayerBlock(nn.Module):
                     embedding_factor=layer_embedding_factor,
                 )
         elif self.hidden_dim_mixed > 0:
-            latent_shape = [1, 1, 1, self.hidden_dim]
-            mixed_latent_shape = [1, 1, 1, self.hidden_dim_mixed]
-            total_latent_shape = [1, 1, 1, self.latent_dim_total]
+            latent_shape = [1, 1, self.hidden_dim]
+            mixed_latent_shape = [1, 1, self.hidden_dim_mixed]
+            total_latent_shape = [1, 1, self.latent_dim_total]
             mixed_input_shape = [
                 *in_features_full[:-1],
                 in_features_full[-1] * self.n_variables,
@@ -1350,7 +993,7 @@ class FieldSpaceLayerBlock(nn.Module):
                 bias=False,
             )
             self.mixed_pattern = (
-                "b v T N D t n d f -> b 1 T N D t n d (v f)"
+                "b v T N t n f -> b 1 T N t n (v f)"
             )
         elif type == 'linear':
             self.layer = get_layer(
@@ -1445,7 +1088,7 @@ class FieldSpaceLayerBlock(nn.Module):
                         requires_grad=True,
                     )
 
-        self.pattern_tokens_reverse: str = 'b v T N D t (n f) d 1 -> b v (T t) (N n) (D d) f'
+        self.pattern_tokens_reverse: str = 'b v T N t (n f) 1 -> b v (T t) (N n) f'
 
     @staticmethod
     def _without_variable_index(
@@ -1467,7 +1110,6 @@ class FieldSpaceLayerBlock(nn.Module):
         preserve_variable_default: bool,
         initialize_indexed_variables_with_same_values: bool = True,
         shared_indexed_times: bool = True,
-        initialize_indexed_depths_with_same_values: bool = True,
         initialize_indexed_space_with_same_values: bool = True,
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         if not enabled:
@@ -1477,10 +1119,6 @@ class FieldSpaceLayerBlock(nn.Module):
                 n_variables=self.n_variables,
                 same_values_variables=True,
             )
-        indexed_n_depths = max(
-            1,
-            self.n_depths // self.in_token_len_depth,
-        )
         indexed_n_space = (
             12 * 4**self.field_zoom
             if self.n_rank_space is not None
@@ -1500,9 +1138,6 @@ class FieldSpaceLayerBlock(nn.Module):
                 self.n_rank_space if indexed_n_space > 1 else None
             ),
             same_values_space=initialize_indexed_space_with_same_values,
-            n_depths=indexed_n_depths,
-            rank_depth=self.n_rank_depth,
-            same_values_depths=initialize_indexed_depths_with_same_values,
         )
 
 
@@ -1528,18 +1163,16 @@ class FieldSpaceLayerBlock(nn.Module):
                 if zoom not in emb[emb_key]:
                     emb[emb_key][zoom] = emb[emb_key][ref_zoom]
 
-    def get_time_depth_overlaps(self, x: torch.Tensor) -> torch.Tensor:
+    def get_time_overlaps(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Apply time/depth overlap padding to tokenized tensors.
+        Apply temporal overlap padding to tokenized tensors.
 
-        :param x: Input tensor of shape ``(b, v, T, N, D, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, T, N, t, n, f)``.
         :return: Tensor with overlap padding applied.
         """
         if self.token_overlap_time:
             x = add_time_overlap_from_neighbor_patches(x, overlap=1, pad_mode="edge")
 
-        if self.token_overlap_depth:
-            x = add_depth_overlap_from_neighbor_patches(x, overlap=1, pad_mode="edge")
 
         return x
 
@@ -1551,7 +1184,7 @@ class FieldSpaceLayerBlock(nn.Module):
         """
         Apply learned residual projection for same/down/up zoom mappings.
 
-        :param residual: Source residual tensor of shape ``(b, v, t, n_src, d, f_src)``.
+        :param residual: Source residual tensor of shape ``(b, v, t, n_src, f_src)``.
         :param target_zoom: Target zoom key used to select/create projection weights.
         :return: Projected tensor aligned to ``target_zoom`` output shape.
         """
@@ -1561,7 +1194,7 @@ class FieldSpaceLayerBlock(nn.Module):
         if mode == "same":
             return projection(residual)
 
-        b, v, t, n_src, d, f_src = residual.shape
+        b, v, t, n_src, f_src = residual.shape
         f_tgt = self.target_features_dict[target_zoom]
 
         if mode == "down":
@@ -1571,14 +1204,14 @@ class FieldSpaceLayerBlock(nn.Module):
                     f"spatial dimension {n_src} is not divisible by {factor}."
                 )
             n_tgt = n_src // factor
-            x = residual.view(b, v, t, n_tgt, factor, d, f_src)
-            x = x.permute(0, 1, 2, 3, 5, 4, 6).contiguous().view(b, v, t, n_tgt, d, factor * f_src)
+            x = residual.view(b, v, t, n_tgt, factor, f_src)
+            x = x.flatten(-2)
             return projection(x)
 
         if mode == "up":
             x = projection(residual)
-            x = x.view(b, v, t, n_src, d, factor, f_tgt)
-            return x.reshape(b, v, t, n_src * factor, d, f_tgt)
+            x = x.view(b, v, t, n_src, factor, f_tgt)
+            return x.reshape(b, v, t, n_src * factor, f_tgt)
 
         raise ValueError(f"Unsupported residual zoom mode `{mode}` for zoom {target_zoom}.")
 
@@ -1590,7 +1223,7 @@ class FieldSpaceLayerBlock(nn.Module):
         """
         Apply per-feature learned scaling to the layer-output branch.
 
-        :param x_out: Layer-output tensor of shape ``(b, v, t, n, d, f)``.
+        :param x_out: Layer-output tensor of shape ``(b, v, t, n, f)``.
         :param target_zoom: Target zoom key used to select gamma weights.
         :return: Layer-output tensor scaled by the learned gamma.
         """
@@ -1631,11 +1264,11 @@ class FieldSpaceLayerBlock(nn.Module):
         """
         Apply the field-space layer to zoomed tensors.
 
-        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, d, f)``.
+        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, f)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
         :param kwargs: Additional keyword arguments (unused).
-        :return: Updated zoom tensors shaped like ``(b, v, t, n, d, f)``.
+        :return: Updated zoom tensors shaped like ``(b, v, t, n, f)``.
         """
         nv = x_zooms[list(self.n_in_features_zooms.keys())[0]].shape[1]
         if self.hidden_dim_mixed > 0 or self.n_variables_out is not None:
@@ -1683,12 +1316,12 @@ class FieldSpaceLayerBlock(nn.Module):
             sample_configs=sample_configs,
         )
 
-        x = self.get_time_depth_overlaps(x)
+        x = self.get_time_overlaps(x)
 
         if self.projects_variables:
             x = rearrange(
                 x,
-                "b v T N D t n d f -> b 1 T N D t n d (v f)",
+                "b v T N t n f -> b 1 T N t n (v f)",
             )
             x = self.layer(
                 x,
@@ -1697,7 +1330,7 @@ class FieldSpaceLayerBlock(nn.Module):
             )
             x = rearrange(
                 x,
-                "b 1 T N D t n d (v f) -> b v T N D t n d f",
+                "b 1 T N t n (v f) -> b v T N t n f",
                 v=self.n_variables_out,
             )
             nv = self.n_variables_out
@@ -1741,7 +1374,7 @@ class FieldSpaceLayerBlock(nn.Module):
                 emb=emb_tokenized,
                 sample_configs=sample_configs,
             )
-        x = x.split(tuple(self.n_out_features_zooms.values()), dim=-3)
+        x = x.split(tuple(self.n_out_features_zooms.values()), dim=-2)
         
         for k, (zoom, n) in enumerate(self.n_out_features_zooms.items()):
             x_zoom_out = rearrange(
@@ -1782,12 +1415,9 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
         target_features: Union[Mapping[int, int], Sequence[int], int] = 1,
         type: str = "linear",
         in_token_len_time: Union[Mapping[int, int], Sequence[int], int] = 1,
-        in_token_len_depth: int = 1,
         out_token_len_time: Union[Mapping[int, int], Sequence[int], int] = 1,
-        out_token_len_depth: int = 1,
         token_overlap_space: bool = False,
         token_overlap_time: bool = False,
-        token_overlap_depth: bool = False,
         rank_space: Union[
             Mapping[int, Optional[int]],
             Sequence[Optional[int]],
@@ -1799,16 +1429,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
             Optional[int],
         ] = None,
         n_rank_time: Union[
-            Mapping[int, Optional[int]],
-            Sequence[Optional[int]],
-            Optional[int],
-        ] = None,
-        rank_depth: Union[
-            Mapping[int, Optional[int]],
-            Sequence[Optional[int]],
-            Optional[int],
-        ] = None,
-        n_rank_depth: Union[
             Mapping[int, Optional[int]],
             Sequence[Optional[int]],
             Optional[int],
@@ -1829,7 +1449,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
             Sequence[Optional[int]],
             Optional[int],
         ] = None,
-        n_depths: Optional[int] = None,
         mult: int = 2,
         hidden_dim: Optional[int] = None,
         hidden_dim_mixed: int = 0,
@@ -1837,7 +1456,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
         use_indexed_output: bool = False,
         use_indexed_mlp: bool = False,
         initialize_indexed_variables_with_same_values: bool = True,
-        initialize_indexed_depths_with_same_values: bool = True,
         initialize_indexed_space_with_same_values: bool = True,
         embed_confs: Optional[Dict[str, Any]] = None,
         embed_confs_factor: Optional[Dict[str, Any]] = None,
@@ -1955,19 +1573,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 "n_rank_time",
             ).items()
         }
-        self.rank_depth_by_zoom = _normalize_axis_values(
-            rank_depth,
-            self.layer_zooms,
-            "rank_depth",
-        )
-        self.n_rank_depth_by_zoom = {
-            zoom: None if value is None else int(value)
-            for zoom, value in _normalize_axis_values(
-                n_rank_depth,
-                self.layer_zooms,
-                "n_rank_depth",
-            ).items()
-        }
         self.rank_variables_by_zoom = {
             zoom: None if value is None else int(value)
             for zoom, value in _normalize_axis_values(
@@ -1994,9 +1599,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
         }
 
         self.field_zoom = int(field_zoom)
-        self.in_token_len_depth = int(in_token_len_depth)
-        self.out_token_len_depth = int(out_token_len_depth)
-        self.n_depths = 1 if n_depths is None else int(n_depths)
         self.use_indexed_input = bool(use_indexed_input)
         self.use_indexed_output = bool(use_indexed_output)
         self.use_indexed_mlp = bool(use_indexed_mlp)
@@ -2004,14 +1606,7 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
         self.use_indexed_layer_norm = bool(use_indexed_layer_norm)
         self.use_ranks_emb_layer = bool(use_ranks_emb_layer)
         self.initialize_indexed_variables_with_same_values = bool(initialize_indexed_variables_with_same_values)
-        self.initialize_indexed_depths_with_same_values = bool(initialize_indexed_depths_with_same_values)
         self.initialize_indexed_space_with_same_values = bool(initialize_indexed_space_with_same_values)
-        if self.in_token_len_depth <= 0:
-            raise ValueError("in_token_len_depth must be positive")
-        if self.out_token_len_depth <= 0:
-            raise ValueError("out_token_len_depth must be positive")
-        if self.n_depths <= 0:
-            raise ValueError("n_depths must be positive")
         for zoom, value in self.rank_variables_by_zoom.items():
             if value is not None and value < 0:
                 raise ValueError(
@@ -2030,27 +1625,8 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 raise ValueError(
                     f"n_rank_time[{zoom}] must be non-negative"
                 )
-        for zoom, value in self.n_rank_depth_by_zoom.items():
-            if value is not None and value < 0:
-                raise ValueError(
-                    f"n_rank_depth[{zoom}] must be non-negative"
-                )
-        uses_indexed_parameters = (
-            self.use_indexed_input
-            or self.use_indexed_output
-            or (type == "mlp" and self.use_indexed_mlp)
-        )
-        if (
-            uses_indexed_parameters
-            and self.n_depths % self.in_token_len_depth != 0
-        ):
-            raise ValueError(
-                "n_depths must be divisible by in_token_len_depth when "
-                "indexed parameters are enabled"
-            )
         self.token_overlap_space = bool(token_overlap_space)
         self.token_overlap_time = bool(token_overlap_time)
-        self.token_overlap_depth = bool(token_overlap_depth)
         self.hidden_dim = int(hidden_dim)
         self.hidden_dim_mixed = int(hidden_dim_mixed)
         self.latent_dim_total = self.hidden_dim + self.hidden_dim_mixed
@@ -2207,22 +1783,18 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 grid_layers=grid_layers,
                 overlap_thickness=int(self.token_overlap_space),
                 token_len_time=self.in_token_len_time_by_zoom[zoom],
-                token_len_depth=self.in_token_len_depth,
             )
             self.input_tokenizers[key] = tokenizer
             n_space = tokenizer.get_features()[0][zoom]
             pre_shape = [
                 self.in_token_len_time_by_zoom[zoom],
                 n_space * self.in_features_dict[zoom],
-                self.in_token_len_depth,
                 1,
             ]
             input_shape = [
                 self.in_token_len_time_by_zoom[zoom]
                 + 2 * int(self.token_overlap_time),
                 n_space * self.in_features_dict[zoom],
-                self.in_token_len_depth
-                + 2 * int(self.token_overlap_depth),
                 1,
             ]
             self.input_shapes_by_zoom[zoom] = input_shape
@@ -2238,7 +1810,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 include_rank_variables=self.use_ranks_emb_layer,
                 initialize_indexed_variables_with_same_values=self.initialize_indexed_variables_with_same_values,
                 shared_indexed_times=False,
-                initialize_indexed_depths_with_same_values=self.initialize_indexed_depths_with_same_values,
                 initialize_indexed_space_with_same_values=self.initialize_indexed_space_with_same_values,
             )
             indexed_dims_norm = self._build_indexed_dims_for_zoom(
@@ -2249,7 +1820,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 include_rank_variables=False,
                 initialize_indexed_variables_with_same_values=self.initialize_indexed_variables_with_same_values,
                 shared_indexed_times=False,
-                initialize_indexed_depths_with_same_values=self.initialize_indexed_depths_with_same_values,
                 initialize_indexed_space_with_same_values=self.initialize_indexed_space_with_same_values,
             )
             emb_tokenizer = Tokenizer(
@@ -2257,11 +1827,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 self.field_zoom,
                 grid_layers=grid_layers,
                 token_len_time=1,
-                token_len_depth=(
-                    self.in_token_len_depth
-                    if embedder and embedder.has_depth()
-                    else 1
-                ),
                 overlap_thickness=int(
                     embed_confs.get("token_overlap_space", False)
                 ),
@@ -2302,7 +1867,7 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 projection_n_variables = 1
             self.input_projection_layers[key] = get_layer(
                 projection_input_shape,
-                [1, 1, 1, self.hidden_dim],
+                [1, 1, self.hidden_dim],
                 ranks=self._ranks_for_zoom(zoom),
                 n_variables=projection_n_variables,
                 indexed_dims=self.indexed_dims_input_by_zoom[zoom],
@@ -2318,7 +1883,7 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 ]
                 self.input_projection_layers_mixed[key] = get_layer(
                     mixed_input_shape,
-                    [1, 1, 1, self.hidden_dim_mixed],
+                    [1, 1, self.hidden_dim_mixed],
                     ranks=self._ranks_for_zoom(zoom),
                     n_variables=1,
                     indexed_dims={},
@@ -2336,7 +1901,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 grid_layers=grid_layers,
                 overlap_thickness=0,
                 token_len_time=self.out_token_len_time_by_zoom[zoom],
-                token_len_depth=self.out_token_len_depth,
             )
             self.target_tokenizers[key] = tokenizer
             n_space = tokenizer.get_features()[1][zoom]
@@ -2345,7 +1909,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 n_space
                 * self.target_features_dict[zoom]
                 * self.update_multiplier,
-                self.out_token_len_depth,
                 1,
             ]
             self.output_shapes_by_zoom[zoom] = output_shape
@@ -2355,7 +1918,7 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 projection_output_shape[-1] *= self.n_variables_out
                 projection_n_variables = 1
             self.output_projection_layers[key] = get_layer(
-                [1, 1, 1, self.latent_dim_total],
+                [1, 1, self.latent_dim_total],
                 projection_output_shape,
                 ranks=self._ranks_for_zoom(zoom),
                 n_variables=projection_n_variables,
@@ -2375,8 +1938,8 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 else None
             )
             self.mlp_layer1: Optional[nn.Module] = get_layer(
-                [1, 1, 1, self.latent_dim_total],
-                [1, 1, 1, mlp_hidden_dim],
+                [1, 1, self.latent_dim_total],
+                [1, 1, mlp_hidden_dim],
                 ranks=[None] * 5,
                 n_variables=mlp_n_variables,
                 indexed_dims=self.indexed_dims_mlp,
@@ -2386,8 +1949,8 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 bias=False,
             )
             self.mlp_layer2: Optional[nn.Module] = get_layer(
-                [1, 1, 1, mlp_hidden_dim],
-                [1, 1, 1, self.latent_dim_total],
+                [1, 1, mlp_hidden_dim],
+                [1, 1, self.latent_dim_total],
                 ranks=[None] * 5,
                 n_variables=mlp_n_variables,
                 indexed_dims=self.indexed_dims_mlp,
@@ -2411,14 +1974,13 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
         self._initialize_ext_residuals()
 
         self.pattern_tokens_reverse = (
-            "b v T N D t (n f) d 1 -> b v (T t) (N n) (D d) f"
+            "b v T N t (n f) 1 -> b v (T t) (N n) f"
         )
 
     def _ranks_for_zoom(self, zoom: int) -> List[Optional[int]]:
         return [
             self.rank_time_by_zoom[zoom],
             self.rank_space_by_zoom[zoom],
-            self.rank_depth_by_zoom[zoom],
             None,
             None,
         ]
@@ -2433,7 +1995,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
         include_rank_variables: bool = True,
         initialize_indexed_variables_with_same_values: bool = True,
         shared_indexed_times: bool = True,
-        initialize_indexed_depths_with_same_values: bool = True,
         initialize_indexed_space_with_same_values: bool = True,
     ) -> Optional[Dict[str, Dict[str, Any]]]:
         if not enabled:
@@ -2443,10 +2004,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 n_variables=self.n_variables,
                 same_values_variables=True,
             )
-        indexed_n_depths = max(
-            1,
-            self.n_depths // self.in_token_len_depth,
-        )
         n_rank_space = self.n_rank_space_by_zoom[zoom]
         indexed_n_space = (
             12 * 4**self.field_zoom
@@ -2475,9 +2032,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 n_rank_space if indexed_n_space > 1 else None
             ),
             same_values_space=initialize_indexed_space_with_same_values,
-            n_depths=indexed_n_depths,
-            rank_depth=self.n_rank_depth_by_zoom[zoom],
-            same_values_depths=initialize_indexed_depths_with_same_values,
         )
 
     def _initialize_ext_residuals(self) -> None:
@@ -2583,12 +2137,6 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
                 overlap=1,
                 pad_mode="edge",
             )
-        if self.token_overlap_depth:
-            x = add_depth_overlap_from_neighbor_patches(
-                x,
-                overlap=1,
-                pad_mode="edge",
-            )
         return x, emb_tokenized
 
     def forward(
@@ -2644,7 +2192,7 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
             if self.projects_variables:
                 x_projection = rearrange(
                     x,
-                    "b v T N D t n d f -> b 1 T N D t n d (v f)",
+                    "b v T N t n f -> b 1 T N t n (v f)",
                 )
             projections.append(
                 self.input_projection_layers[str(zoom)](
@@ -2656,7 +2204,7 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
             if self.hidden_dim_mixed > 0:
                 x_mixed = rearrange(
                     x,
-                    "b v T N D t n d f -> b 1 T N D t n d (v f)",
+                    "b v T N t n f -> b 1 T N t n (v f)",
                 )
                 mixed_projections.append(
                     self.input_projection_layers_mixed[str(zoom)](
@@ -2703,7 +2251,7 @@ class ExtFieldSpaceLayerBlock(FieldSpaceLayerBlock):
             if self.projects_variables:
                 x_zoom_out = rearrange(
                     x_zoom_out,
-                    "b 1 T N D t n d (v f) -> b v T N D t n d f",
+                    "b 1 T N t n (v f) -> b v T N t n f",
                     v=self.n_variables_out,
                 )
                 n_variables = self.n_variables_out

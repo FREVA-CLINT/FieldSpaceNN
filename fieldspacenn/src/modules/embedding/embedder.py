@@ -51,7 +51,7 @@ class BaseEmbedder(nn.Module):
         Perform the forward pass to embed the tensor.
 
         :param emb: Input tensor to embed, typically shaped like
-            ``(b, v, t, n, d, f)`` or a subset of those dimensions.
+            ``(b, v, t, n, f)`` or a subset of those dimensions.
         :param output_zoom: Optional output zoom level.
         :return: Embedded tensor with the last dimension expanded to ``embed_dim``.
         """
@@ -96,7 +96,7 @@ class ZoomBaseEmbedder(nn.Module):
         """
         Perform the forward pass to embed the tensor.
 
-        :param emb: Mapping of zoom to tensors shaped like ``(b, v, t, n, d, f)``.
+        :param emb: Mapping of zoom to tensors shaped like ``(b, v, t, n, f)``.
         :param output_zoom: Optional output zoom level.
         :param sample_configs: Optional sampling configuration dictionary.
         :return: Embedded tensor for the configured zoom with the last dimension
@@ -608,168 +608,41 @@ class VariableEmbedder(BaseEmbedder):
 
 
 
-class GroupDepthEmbedder(BaseEmbedder):
-
-    def __init__(
-        self,
-        name: str,
-        in_channels: Optional[int],
-        embed_dim: int,
-        in_features: Sequence[Optional[int]],
-        init_value: Optional[float] = None,
-        **kwargs: Any
-    ) -> None:
-        """
-        Initialize per-group depth embeddings.
-
-        :param name: Embedder name.
-        :param in_channels: Unused legacy argument kept for config compatibility.
-        :param embed_dim: Dimensionality of the embedding output.
-        :param in_features: Number of depth entries available for each group.
-        :param init_value: Optional constant initialization value.
-        :param kwargs: Additional keyword arguments (unused).
-        :return: None.
-        """
-        super().__init__(name, 0 if in_channels is None else in_channels, embed_dim)
-
-        self.keep_dims: List[str] = ["b", "d", "c"]
-        self.in_features: List[Optional[int]] = [None if feat is None else int(feat) for feat in in_features]
-        self.embedding_fn: nn.ModuleList = nn.ModuleList(
-            [
-                nn.Embedding(group_in_features, self.embed_dim)
-                if group_in_features is not None and group_in_features > 0
-                else nn.Identity()
-                for group_in_features in self.in_features
-            ]
-        )
-
-        if init_value is not None:
-            for embedder in self.embedding_fn:
-                if isinstance(embedder, nn.Embedding):
-                    embedder.weight.data.fill_(init_value)
-
-    def forward(
-        self,
-        emb: Tuple[Union[int, torch.Tensor], torch.Tensor],
-        output_zoom: Optional[int] = None,
-        **kwargs: Any
-    ) -> torch.Tensor:
-        """
-        Embed depth indices for a specific variable group.
-
-        :param emb: Tuple of ``(group_id, depth_ids)`` where ``group_id`` selects the
-            group-specific embedding table and ``depth_ids`` indexes the depth entries.
-        :param output_zoom: Unused.
-        :param kwargs: Additional keyword arguments (unused).
-        :return: Depth embedding tensor of shape ``(d, embed_dim)`` or compatible.
-        """
-        group_id, depth_ids = emb
-        if isinstance(group_id, torch.Tensor):
-            if group_id.numel()>1:
-                group_id = group_id[0]
-            group_id = int(group_id.item())
-        else:
-            group_id = int(group_id)
-
-        if group_id >= len(self.embedding_fn):
-            raise IndexError(f"group_id {group_id} out of range for {len(self.embedding_fn)} group depth embedders")
-
-        group_in_features = self.in_features[group_id]
-        if group_in_features is None or group_in_features <= 0:
-            return torch.zeros(*depth_ids.shape, 1, self.embed_dim, device=depth_ids.device)
-
-        return self.embedding_fn[group_id](depth_ids)
-
-
 class PressureLevelEmbedder(BaseEmbedder):
+    """Embed the pressure coordinate of each flattened variable channel."""
 
     def __init__(
-        self,
-        name: str,
-        in_channels: Optional[int],
-        embed_dim: int,
-        reference_pressure_hpa: Optional[float] = 1100,
-        top_pressure_hpa: Optional[float] = 50,
-        use_surface_embedding: Optional[bool] = True,
-        **kwargs: Any
+        self, name: str, in_channels: Optional[int], embed_dim: int,
+        reference_pressure_hpa: float = 1100, top_pressure_hpa: float = 50,
+        use_surface_embedding: bool = True, **kwargs: Any,
     ) -> None:
-        """
-        Initialize per-group depth embeddings.
-
-        :param name: Embedder name.
-        :param in_channels: Unused legacy argument kept for config compatibility.
-        :param embed_dim: Dimensionality of the embedding output.
-        :param init_value: Optional constant initialization value.
-        :param kwargs: Additional keyword arguments (unused).
-        :return: None.
-        """
-        super().__init__(name, 0 if in_channels is None else in_channels, embed_dim)
-
-        self.keep_dims: List[str] = ["b", "d", "c"]
-        self.in_features: List[Optional[int]] = [None if feat is None else int(feat) for feat in in_channels]
-
-        self.top_pressure_hpa = top_pressure_hpa
+        super().__init__(name, 1, embed_dim)
+        self.keep_dims = ["b", "v", "c"]
         self.reference_pressure_hpa = reference_pressure_hpa
-
-        self.embedding_fn: nn.ModuleList = nn.ModuleList()
-        self.forward_fcns = []
-
-        self.use_surface_embedding = use_surface_embedding 
-        if any(features == 1 for features in in_channels) and use_surface_embedding:
-            self.use_surface_embedding = True
-            self.surface_embedding = nn.Parameter(torch.empty(1, self.embed_dim))
-            nn.init.normal_(self.surface_embedding) 
-
-        if any(features > 1 for features in in_channels):
-            self.pressure_level_embedder: nn.Module = nn.Sequential(
-            RandomFourierLayer(
-                in_features=1,
-                n_neurons=self.embed_dim,
-                wave_length=1
-            ),
-            nn.Linear(self.embed_dim, self.embed_dim),
-            nn.GELU(),
-            nn.Linear(self.embed_dim, self.embed_dim),
-        )
-            
-    def normalize_pressure(
-        self,
-        pressure_hpa: torch.Tensor,
-    ) -> torch.Tensor:
-        pressure_hpa = self.reference_pressure_hpa - pressure_hpa.clamp_min(1e-4)
-
-        log_pressure_range = math.log(self.reference_pressure_hpa / self.top_pressure_hpa)
-        log_reference_pressure = math.log(self.reference_pressure_hpa)
-
-        log_height_coordinate = (
-            log_reference_pressure - torch.log(pressure_hpa)
-        )
-
-        return log_height_coordinate / log_pressure_range
-        
-    def forward(
-        self,
-        emb: Tuple[Union[int, torch.Tensor], torch.Tensor],
-        output_zoom: Optional[int] = None,
-        **kwargs: Any
-    ) -> torch.Tensor:
-        """
-        Embed depth indices for a specific variable group.
-
-        :param emb: Tuple of ``(group_id, depth_ids)`` where ``group_id`` selects the
-            group-specific embedding table and ``depth_ids`` indexes the depth entries.
-        :param output_zoom: Unused.
-        :param kwargs: Additional keyword arguments (unused).
-        :return: Depth embedding tensor of shape ``(d, embed_dim)`` or compatible.
-        """
-        if emb.dim() == 1 and self.use_surface_embedding:
-            return self.surface_embedding.expand(emb.shape[0],-1).view(emb.shape[0],1,-1)
-        
+        self.top_pressure_hpa = top_pressure_hpa
+        surface = torch.zeros(embed_dim)
+        if use_surface_embedding:
+            self.surface_embedding = nn.Parameter(surface.normal_())
         else:
-            return self.pressure_level_embedder(
-                self.normalize_pressure(emb).unsqueeze(dim=-1)
-                )
+            self.register_buffer("surface_embedding", surface)
+        self.pressure_level_embedder = nn.Sequential(
+            RandomFourierLayer(in_features=1, n_neurons=embed_dim, wave_length=1),
+            nn.Linear(embed_dim, embed_dim),
+            nn.GELU(),
+            nn.Linear(embed_dim, embed_dim),
+        )
 
+    def normalize_pressure(self, pressure_hpa: torch.Tensor) -> torch.Tensor:
+        remaining = (self.reference_pressure_hpa - pressure_hpa).clamp_min(1e-4)
+        return torch.log(self.reference_pressure_hpa / remaining) / math.log(
+            self.reference_pressure_hpa / self.top_pressure_hpa
+        )
+
+    def forward(self, emb: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+        is_level = emb.isfinite()
+        pressure = torch.where(is_level, emb, 0)
+        encoded = self.pressure_level_embedder(self.normalize_pressure(pressure).unsqueeze(-1))
+        return torch.where(is_level.unsqueeze(-1), encoded, self.surface_embedding)
 
 
 class StaticVariableFieldReshaper(nn.Module):
@@ -782,15 +655,15 @@ class StaticVariableFieldReshaper(nn.Module):
         """
         super().__init__()
 
-        self.variables_as_features: str = 'b v t n f d-> b t n (f v d)'
+        self.variables_as_features: str = 'b v t n f -> b t n (v f)'
 
     def forward(self, static_variables: torch.Tensor) -> torch.Tensor:
         """
-        Collapse variable and depth dimensions into the feature dimension.
+        Collapse variables into the feature dimension.
 
-        :param static_variables: Tensor of shape ``(b, v, t, n, d, f)``,
-            arranged internally as ``b v t n f d``.
-        :return: Reshaped tensor of shape ``(b, t, n, f*v*d)``.
+        :param static_variables: Tensor of shape ``(b, v, t, n, f)``,
+            with the feature axis last.
+        :return: Reshaped tensor of shape ``(b, t, n, v*f)``.
         """
         return rearrange(static_variables, self.variables_as_features)
 
@@ -1182,13 +1055,12 @@ class SpatialConditioningEmbedder(BaseEmbedder):
             token_zoom=self.zoom,
             grid_layers={} if grid_layers is None else grid_layers,
             token_len_time=1,
-            token_len_depth=1,
-        )
+                    )
         token_features = [*self.tokenizer.token_size, self.in_channels]
-        hidden_features = [1, 1, 1, int(hidden_dim or self.embed_dim)]
+        hidden_features = [1, 1, int(hidden_dim or self.embed_dim)]
         self.mlp = MLP_fac(
             token_features,
-            [1, 1, 1, self.embed_dim],
+            [1, 1, self.embed_dim],
             hidden_dim=hidden_features,
             ranks=[None] * len(token_features),
             n_variables=int(n_variables),
@@ -1239,26 +1111,25 @@ class SpatialConditioningEmbedder(BaseEmbedder):
                     f"Spatial conditioning shapes differ at zoom {zoom}: {shapes}."
                 )
             if (
-                mean.ndim != 6
+                mean.ndim != 5
                 or mean.shape[2] < 1
                 or mean.shape[4] != 1
-                or mean.shape[5] != 1
             ):
                 raise ValueError(
                     "Spatial conditioning fields must have shape "
-                    "(batch, variables, time, space, 1, 1) with at least "
+                    "(batch, variables, time, space, 1) with at least "
                     "one timestep."
                 )
             fields[zoom] = torch.cat(zoom_fields, dim=-1)
 
         tokens = self.tokenizer(fields, sample_configs=sample_configs or {})
         projected = self.mlp(tokens, emb=embedding_inputs)
-        if tuple(projected.shape[4:8]) != (1, 1, 1, 1):
+        if tuple(projected.shape[4:6]) != (1, 1):
             raise ValueError(
-                "SpatialConditioningEmbedder requires singleton depth and inner "
+                "SpatialConditioningEmbedder requires singleton inner "
                 "token dimensions."
             )
-        return projected[:, :, :, :, 0, 0, 0, 0, :]
+        return projected[:, :, :, :, 0, 0, :]
 
 
 # Embedder manager to handle shared or non-shared instances
@@ -1440,7 +1311,7 @@ class EmbedderSequential(nn.Module):
         configured_dims = set(self.get_embedding_dims())
         return [
             dim
-            for dim in ("b", "v", "t", "s", "d", "c")
+            for dim in ("b", "v", "t", "s", "c")
             if dim in configured_dims
         ]
     
@@ -1460,14 +1331,6 @@ class EmbedderSequential(nn.Module):
         """
         return 's' in self.get_active_dims()
     
-    def has_depth(self) -> bool:
-        """
-        Check whether any embedder outputs a depth dimension.
-
-        :return: True if "d" appears in the embedding dims.
-        """
-        return 'd' in self.get_active_dims()
-    
     def has_var(self) -> bool:
         """
         Check whether any embedder outputs a variable dimension.
@@ -1486,7 +1349,7 @@ class EmbedderSequential(nn.Module):
         Combine embeddings from each embedder according to the selected mode.
 
         :param inputs: Mapping from embedder name to input tensor, typically shaped like
-            ``(b, v, t, n, d, f)`` or a subset based on the embedder's `keep_dims`.
+            ``(b, v, t, n, f)`` or a subset based on the embedder's `keep_dims`.
         :param sample_configs: Optional sampling configuration dictionary.
         :param output_zoom: Optional output zoom level.
         :return: Combined embedding tensor with shape ``(b, v, t, s, c)``.

@@ -142,19 +142,10 @@ class ExpandFeaturesLayer(nn.Module):
 
     def forward(
         self,
-        x_zooms_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        x_zooms: Dict[int, torch.Tensor],
         **kwargs: Any,
-    ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        del kwargs
-        return [
-            {
-                int(zoom): self._expand(tensor, int(zoom))
-                for zoom, tensor in group.items()
-            }
-            if group is not None
-            else None
-            for group in x_zooms_groups
-        ]
+    ) -> Dict[int, torch.Tensor]:
+        return {zoom: self._expand(tensor, zoom) for zoom, tensor in x_zooms.items()}
 
 
 class SelectFeaturesLayerConfig:
@@ -250,19 +241,10 @@ class SelectFeaturesLayer(nn.Module):
 
     def forward(
         self,
-        x_zooms_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        x_zooms: Dict[int, torch.Tensor],
         **kwargs: Any,
-    ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        del kwargs
-        return [
-            {
-                int(zoom): self._select(tensor, int(zoom))
-                for zoom, tensor in group.items()
-            }
-            if group is not None
-            else None
-            for group in x_zooms_groups
-        ]
+    ) -> Dict[int, torch.Tensor]:
+        return {zoom: self._select(tensor, zoom) for zoom, tensor in x_zooms.items()}
 
 
 class ZoomLevelTransformConfig:
@@ -423,16 +405,9 @@ class ReencodeZoomsLayer(nn.Module):
 
     def _partition_available_zooms(
         self,
-        x_zooms_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        x_zooms: Dict[int, torch.Tensor],
     ) -> tuple[List[int], List[int]]:
-        available_zooms = sorted(
-            {
-                int(zoom)
-                for group in x_zooms_groups
-                if group
-                for zoom in group
-            }
-        )
+        available_zooms = sorted(x_zooms)
         if self.decode_zoom is None:
             return available_zooms, []
         return (
@@ -442,10 +417,10 @@ class ReencodeZoomsLayer(nn.Module):
 
     def _resolve_reencoded_highest_zoom(
         self,
-        x_zooms_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        x_zooms: Dict[int, torch.Tensor],
         sample_configs: Mapping[int, Mapping[str, Any]],
     ) -> Optional[int]:
-        reencoded_zooms, passthrough_zooms = self._partition_available_zooms(x_zooms_groups)
+        reencoded_zooms, passthrough_zooms = self._partition_available_zooms(x_zooms)
         if reencoded_zooms:
             return max(reencoded_zooms)
         if passthrough_zooms:
@@ -460,10 +435,10 @@ class ReencodeZoomsLayer(nn.Module):
 
     def _resolve_runtime_output_zooms(
         self,
-        x_zooms_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        x_zooms: Dict[int, torch.Tensor],
         reencoded_highest_zoom: Optional[int],
     ) -> List[int]:
-        _, passthrough_zooms = self._partition_available_zooms(x_zooms_groups)
+        _, passthrough_zooms = self._partition_available_zooms(x_zooms)
         requested_output_zooms = _normalize_unique_sorted_zooms(self.requested_out_zooms)
         if not requested_output_zooms:
             output_zooms = []
@@ -483,14 +458,7 @@ class ReencodeZoomsLayer(nn.Module):
                 if zoom not in passthrough_zooms and zoom > reencoded_highest_zoom
             ]
         if invalid_output_zooms:
-            input_zooms = sorted(
-                {
-                    int(zoom)
-                    for group in x_zooms_groups
-                    if group
-                    for zoom in group
-                }
-            )
+            input_zooms = sorted(x_zooms)
             raise ValueError(
                 "ReencodeZoomsLayer requires requested output zooms above the re-encode limit "
                 "to already exist as higher untouched inputs, "
@@ -499,7 +467,7 @@ class ReencodeZoomsLayer(nn.Module):
             )
         return sorted(dict.fromkeys(requested_output_zooms + passthrough_zooms))
 
-    def _partition_group_zooms(
+    def _partition_zooms(
         self,
         x_zooms: Dict[int, torch.Tensor],
     ) -> tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor]]:
@@ -512,15 +480,13 @@ class ReencodeZoomsLayer(nn.Module):
 
     def forward(
         self,
-        x_zooms_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        x_zooms: Dict[int, torch.Tensor],
         sample_configs: Mapping[int, Any],
-        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Dict[str, Any]]] = None,
-    ) -> Sequence[Optional[Dict[int, torch.Tensor]]]:
-        del mask_groups
-        del emb_groups
-        if not x_zooms_groups:
-            return list(x_zooms_groups)
+        mask_zooms: Optional[Dict[int, torch.Tensor]] = None,
+        emb: Optional[Dict[str, Any]] = None,
+    ) -> Dict[int, torch.Tensor]:
+        if not x_zooms:
+            return {}
 
         int_sample_configs = {
             int(zoom): config
@@ -528,11 +494,11 @@ class ReencodeZoomsLayer(nn.Module):
             if isinstance(zoom, int)
         }
         reencoded_highest_zoom = self._resolve_reencoded_highest_zoom(
-            x_zooms_groups,
+            x_zooms,
             int_sample_configs,
         )
         output_zooms = self._resolve_runtime_output_zooms(
-            x_zooms_groups,
+            x_zooms,
             reencoded_highest_zoom,
         )
         required_sample_zooms = (
@@ -553,62 +519,45 @@ class ReencodeZoomsLayer(nn.Module):
             sample_configs=int_sample_configs,
         )
         patch_index_zooms = _extract_patch_index_zooms(int_sample_configs)
-        reencoded_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        for group_idx, x_zooms in enumerate(x_zooms_groups):
-            if x_zooms is None:
-                reencoded_groups.append(None)
-                continue
-            if not x_zooms:
-                reencoded_groups.append({})
-                continue
-
-            reencoded_group, passthrough_group = self._partition_group_zooms(x_zooms)
-            group_outputs = {
-                zoom: tensor
-                for zoom, tensor in passthrough_group.items()
-                if zoom in output_zooms
+        reencoded, passthrough = self._partition_zooms(x_zooms)
+        outputs = {
+            zoom: tensor
+            for zoom, tensor in passthrough.items()
+            if zoom in output_zooms
+        }
+        reencoded_output_zooms = (
+            []
+            if reencoded_highest_zoom is None
+            else [zoom for zoom in output_zooms if zoom <= reencoded_highest_zoom]
+        )
+        if reencoded_highest_zoom is not None and reencoded_output_zooms:
+            decoded = decode_zooms(
+                reencoded,
+                sample_configs=int_sample_configs,
+                out_zoom=reencoded_highest_zoom,
+            )
+            decoded_highest = decoded[reencoded_highest_zoom]
+            encoded_inputs = {
+                zoom: (
+                    decoded_highest
+                    if zoom == reencoded_highest_zoom
+                    else to_zoom(
+                        decoded_highest,
+                        in_zoom=reencoded_highest_zoom,
+                        out_zoom=zoom,
+                    )[0]
+                )
+                for zoom in reencoded_output_zooms
             }
-            reencoded_output_zooms = (
-                []
-                if reencoded_highest_zoom is None
-                else [zoom for zoom in output_zooms if zoom <= reencoded_highest_zoom]
-            )
-            if reencoded_highest_zoom is not None and reencoded_output_zooms:
-                decoded_group = decode_zooms(
-                    reencoded_group,
+            outputs.update(
+                encode_zooms(
+                    encoded_inputs,
                     sample_configs=int_sample_configs,
-                    out_zoom=reencoded_highest_zoom,
+                    patch_index_zooms=patch_index_zooms,
                 )
-                if reencoded_highest_zoom not in decoded_group:
-                    raise ValueError(
-                        f"ReencodeZoomsLayer failed to decode group {group_idx} to zoom "
-                        f"{reencoded_highest_zoom}."
-                    )
-                decoded_highest = decoded_group[reencoded_highest_zoom]
-                encoded_inputs = {
-                    zoom: (
-                        decoded_highest
-                        if zoom == reencoded_highest_zoom
-                        else to_zoom(
-                            decoded_highest,
-                            in_zoom=reencoded_highest_zoom,
-                            out_zoom=zoom,
-                        )[0]
-                    )
-                    for zoom in reencoded_output_zooms
-                }
-                group_outputs.update(
-                    encode_zooms(
-                        encoded_inputs,
-                        sample_configs=int_sample_configs,
-                        patch_index_zooms=patch_index_zooms,
-                    )
-                )
-
-            reencoded_groups.append(
-                {zoom: group_outputs[zoom] for zoom in output_zooms if zoom in group_outputs}
             )
-        return reencoded_groups
+
+        return {zoom: outputs[zoom] for zoom in output_zooms if zoom in outputs}
 
 
 class ZoomLevelTransformLayer(nn.Module):
@@ -713,53 +662,23 @@ class ZoomLevelTransformLayer(nn.Module):
 
     def forward(
         self,
-        x_zooms_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        x_zooms: Dict[int, torch.Tensor],
         sample_configs: Mapping[int, Any],
-        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Dict[str, Any]]] = None,
-    ) -> Sequence[Optional[Dict[int, torch.Tensor]]]:
-        del emb_groups
-
-        for group_idx, x_zooms in enumerate(x_zooms_groups):
-            if x_zooms is None:
-                continue
-            for reference_zoom, out_zoom in self.zoom_mapping.items():
-                if reference_zoom not in x_zooms:
-                    raise ValueError(
-                        f"{type(self).__name__} requires reference zoom {reference_zoom} "
-                        f"in group {group_idx}."
+        mask_zooms: Optional[Dict[int, torch.Tensor]] = None,
+        emb: Optional[Dict[str, Any]] = None,
+    ) -> Dict[int, torch.Tensor]:
+        fields = dict(x_zooms)
+        for reference_zoom, out_zoom in self.zoom_mapping.items():
+            if reference_zoom not in fields:
+                raise ValueError(f"{type(self).__name__} requires reference zoom {reference_zoom}")
+            if out_zoom in fields and not self.overwrite_existing:
+                raise ValueError(f"{type(self).__name__} would overwrite zoom {out_zoom}")
+            fields[out_zoom] = self._transform_tensor(fields[reference_zoom], reference_zoom, out_zoom)
+            if out_zoom not in sample_configs:
+                sample_configs[out_zoom] = copy.deepcopy(sample_configs[reference_zoom])
+            if mask_zooms is not None and reference_zoom in mask_zooms:
+                if self.overwrite_existing or out_zoom not in mask_zooms:
+                    mask_zooms[out_zoom] = self._transform_mask(
+                        mask_zooms[reference_zoom], reference_zoom, out_zoom, fields[out_zoom].shape
                     )
-                if out_zoom in x_zooms and not self.overwrite_existing:
-                    raise ValueError(
-                        f"{type(self).__name__} will not overwrite existing zoom {out_zoom} "
-                        f"in group {group_idx}."
-                    )
-                x_zooms[out_zoom] = self._transform_tensor(
-                    x_zooms[reference_zoom],
-                    reference_zoom,
-                    out_zoom,
-                )
-
-                if out_zoom not in sample_configs:
-                    if reference_zoom not in sample_configs:
-                        raise ValueError(
-                            f"{type(self).__name__} requires sample_configs for reference zoom "
-                            f"{reference_zoom}."
-                        )
-                    sample_configs[out_zoom] = copy.deepcopy(sample_configs[reference_zoom])
-
-                if mask_groups is not None and group_idx < len(mask_groups):
-                    mask_zooms = mask_groups[group_idx]
-                    if (
-                        mask_zooms is not None
-                        and reference_zoom in mask_zooms
-                        and (self.overwrite_existing or out_zoom not in mask_zooms)
-                    ):
-                        mask_zooms[out_zoom] = self._transform_mask(
-                            mask_zooms[reference_zoom],
-                            reference_zoom,
-                            out_zoom,
-                            x_zooms[out_zoom].shape,
-                        )
-
-        return x_zooms_groups
+        return fields

@@ -56,147 +56,6 @@ def invert_dict(d: Mapping[Any, Any]) -> Dict[Any, List[Any]]:
     return inverted_d
 
 
-def _normalize_variables_config(
-    variables_cfg: Mapping[str, Any],
-) -> Tuple[Dict[str, List[str]], Dict[str, Optional[int]]]:
-    """
-    Normalize variable config to ordered names per group and optional explicit ids.
-
-    Supported group formats:
-    - list: ``group: [var_a, var_b]``
-    - dict with shorthand ids: ``group: {var_a: 0, var_b: 4}``
-    - dict with explicit field: ``group: {var_a: {variable_id: 0}}``
-    """
-    variables_by_group: Dict[str, List[str]] = {}
-    explicit_ids: Dict[str, Optional[int]] = {}
-
-    for group, group_vars in variables_cfg.items():
-        if isinstance(group_vars, (list, ListConfig)):
-            var_names = [str(var_name) for var_name in group_vars]
-            variables_by_group[group] = var_names
-            for var_name in var_names:
-                explicit_ids[var_name] = None
-            continue
-
-        if isinstance(group_vars, Mapping):
-            var_names = []
-            for var_name, var_conf in group_vars.items():
-                var_name = str(var_name)
-                var_names.append(var_name)
-
-                var_id: Optional[int] = None
-                if isinstance(var_conf, Mapping):
-                    if "variable_id" in var_conf and var_conf["variable_id"] is not None:
-                        var_id = int(var_conf["variable_id"])
-                elif var_conf is not None:
-                    var_id = int(var_conf)
-
-                explicit_ids[var_name] = var_id
-
-            variables_by_group[group] = var_names
-            continue
-
-        raise ValueError(
-            f"Unsupported variables config for group `{group}`: {type(group_vars)}. "
-            "Use a list or dict."
-        )
-
-    return variables_by_group, explicit_ids
-
-
-def _resolve_global_variable_ids(
-    variables_by_group: Mapping[str, Sequence[str]],
-    explicit_ids: Mapping[str, Optional[int]],
-) -> Dict[str, int]:
-    """
-    Resolve one global id per variable.
-
-    Explicit ids are respected; missing ids are assigned to the next free integer.
-    """
-    resolved_ids: Dict[str, int] = {}
-    used_ids = set()
-
-    for group in variables_by_group.keys():
-        for var_name in variables_by_group[group]:
-            var_id = explicit_ids.get(var_name, None)
-            if var_id is None:
-                continue
-            resolved_ids[var_name] = int(var_id)
-            used_ids.add(int(var_id))
-
-    next_id = 0
-    for group in variables_by_group.keys():
-        for var_name in variables_by_group[group]:
-            if var_name in resolved_ids:
-                continue
-            while next_id in used_ids:
-                next_id += 1
-            resolved_ids[var_name] = next_id
-            used_ids.add(next_id)
-            next_id += 1
-
-    return resolved_ids
-
-
-def _normalize_variable_group_zooms_config(
-    group_zooms_cfg: Optional[Mapping[str, Any]],
-    group_names: Sequence[str],
-    default_zooms: Sequence[int],
-) -> Dict[str, List[int]]:
-    """
-    Normalize optional per-group zoom filters.
-
-    When a group is omitted, it defaults to all configured sampling zooms.
-    """
-    if isinstance(group_zooms_cfg, (DictConfig, ListConfig)):
-        group_zooms_cfg = OmegaConf.to_container(group_zooms_cfg, resolve=True)
-
-    if group_zooms_cfg is None:
-        group_zooms_cfg = {}
-
-    if not isinstance(group_zooms_cfg, Mapping):
-        raise ValueError(
-            f"Unsupported `variable_group_zooms` config type: {type(group_zooms_cfg)}. "
-            "Use a mapping of group names to zoom lists."
-        )
-
-    default_zoom_list = [int(zoom) for zoom in default_zooms]
-    default_zoom_set = set(default_zoom_list)
-    group_names_set = {str(group_name) for group_name in group_names}
-    unknown_groups = sorted(set(group_zooms_cfg.keys()) - group_names_set)
-    if unknown_groups:
-        raise ValueError(
-            "`variable_group_zooms` contains unknown groups: "
-            f"{unknown_groups}. Expected one of {sorted(group_names_set)}."
-        )
-
-    normalized: Dict[str, List[int]] = {}
-    for group_name in group_names:
-        zooms_cfg = group_zooms_cfg.get(group_name, default_zoom_list)
-        if zooms_cfg is None:
-            zooms = list(default_zoom_list)
-        elif isinstance(zooms_cfg, (int, np.integer)):
-            zooms = [int(zooms_cfg)]
-        elif isinstance(zooms_cfg, (list, tuple, set, ListConfig)):
-            zooms = [int(zoom) for zoom in zooms_cfg]
-        else:
-            raise ValueError(
-                f"Unsupported zoom config for group `{group_name}`: {type(zooms_cfg)}. "
-                "Use an int, a list of ints, or null."
-            )
-
-        invalid_zooms = sorted(set(zooms) - default_zoom_set)
-        if invalid_zooms:
-            raise ValueError(
-                f"`variable_group_zooms[{group_name}]` contains zooms {invalid_zooms}, "
-                f"but only sampling zooms {sorted(default_zoom_set)} are available."
-            )
-
-        normalized[group_name] = sorted(dict.fromkeys(zooms))
-
-    return normalized
-
-
 def _normalize_sampling_times_emb_config(
     sampling_times_emb_cfg: Optional[Mapping[str, Any]],
 ) -> Optional[Dict[str, int]]:
@@ -306,8 +165,6 @@ class BaseDataset(Dataset):
         mask_zooms: Optional[Mapping[int, Any]] = None,
         p_dropout: float = 0,
         p_dropout_all: float = 0,
-        p_drop_groups: float = 0,
-        n_drop_groups: int = -1,
         random_p: bool = False,
         skewness_exp: float = 2,
         n_sample_variables: int = -1,
@@ -319,7 +176,6 @@ class BaseDataset(Dataset):
         normalize_data: bool = True,
         mask_ts_mode: str = 'repeat',
         variables_as_features: bool = False,
-        variable_group_zooms: Optional[Mapping[str, Any]] = None,
         target_time_shift: int = 0,
         overwrite_depths: Optional[Sequence[float]] = None,
     ) -> None:
@@ -336,8 +192,6 @@ class BaseDataset(Dataset):
         :param mask_zooms: Optional mask configuration per zoom level.
         :param p_dropout: Base dropout probability for spatial masking.
         :param p_dropout_all: Probability to drop entire samples across zooms.
-        :param p_drop_groups: Probability to drop whole variable groups.
-        :param n_drop_groups: Number of variable groups to keep (or -1 for all).
         :param random_p: Whether to sample dropout probabilities per variable.
         :param skewness_exp: Exponent used for skewed dropout sampling.
         :param n_sample_variables: Number of variables to sample per group (-1 for all).
@@ -349,9 +203,6 @@ class BaseDataset(Dataset):
         :param normalize_data: Whether to normalize variables with saved stats.
         :param mask_ts_mode: Strategy for masking the last timestep.
         :param variables_as_features: Whether to treat variables as features.
-        :param variable_group_zooms: Optional mapping from variable-group name to the
-            zoom levels where that group should be loaded. Omitted groups default to all
-            sampling zooms.
         :param target_time_shift: Shift applied to target sample centers relative to source centers.
         :param overwrite_depths: Optional replacement values for the vertical ``level``
             coordinate. Applied only when the loaded variables expose a ``level`` dimension.
@@ -393,8 +244,6 @@ class BaseDataset(Dataset):
         self.skewness_exp: float = skewness_exp
         self.n_sample_variables: int = n_sample_variables
         self.deterministic: bool = deterministic
-        self.p_drop_groups: float = p_drop_groups
-        self.n_drop_groups: int = n_drop_groups
         self.output_differences: bool = output_differences
         self.output_binary_mask: bool = output_binary_mask
         self.mask_zooms: Optional[Mapping[int, Any]] = mask_zooms
@@ -464,13 +313,6 @@ class BaseDataset(Dataset):
             with xr.open_dataset(file) as ds:
                 self.time_steps_files.append(len(ds.time))
 
-        normalized_variables_by_group, explicit_variable_ids = _normalize_variables_config(self.data_dict['variables'])
-        normalized_variable_group_zooms = _normalize_variable_group_zooms_config(
-            variable_group_zooms,
-            list(normalized_variables_by_group.keys()),
-            self.zooms,
-        )
-
         # Build index map of (file, time window, region) per zoom.
         # Store index maps as compact numpy arrays to reduce Python object overhead.
         # Each row is one independent sample: [file_idx, region_idx, center_time].
@@ -529,40 +371,36 @@ class BaseDataset(Dataset):
             z: np.asarray(idx_map, dtype=np.int32) for z, idx_map in self.index_map.items()
         }
 
-        # One-dimensional forcings are time-dependent conditioning data. They are
-        # loaded directly and must not participate in spatial grid mappings.
-        self.forcing_variables: List[str] = list(
-            self.data_dict['variables'].get('embedding_1D', [])
-        )
+        variables = self.data_dict["variables"]
+        self.variables = list(variables["fields"])
+        self.static_variables = list(variables.get("embedding", ()))
+        self.forcing_variables = list(variables.get("embedding_1D", ()))
+        if not self.variables:
+            raise ValueError("Configure at least one field variable")
 
-        # Build variable group indices for embedding and masking.
-        self.variables_by_group = normalized_variables_by_group
-        self.data_dict['variables'] = self.variables_by_group
-        self.variable_group_zooms = normalized_variable_group_zooms
-        self.group_zooms = {
-            group_name: set(group_zooms) for group_name, group_zooms in self.variable_group_zooms.items()
-        }
-        self.all_variable_ids = _resolve_global_variable_ids(self.variables_by_group, explicit_variable_ids)
-        all_variables: List[str] = []
-        self.group_ids: Dict[str, int] = {}
-        self.embed_group_ids: Dict[str, int] = {}
-        embed_group_id = 0
-        for group_id, (group, vars) in enumerate(self.variables_by_group.items()):
-            if group == 'embedding_1D':
-                continue
-            all_variables += vars
-            self.group_ids[group] = (group_id)
-            if group != 'embedding':
-                self.embed_group_ids[group] = embed_group_id
-                embed_group_id += 1
+        all_variables = self.variables + self.static_variables
+        with xr.open_dataset(self.data_dict["source"][self.zooms[0]]["files"][0]) as reference:
+            self.channel_variables: List[str] = []
+            channel_levels = []
+            level_indices = []
+            for name in self.variables:
+                levels = (
+                    self._resolve_depth_values(reference[name]["level"].values).tolist()
+                    if "level" in reference[name].dims
+                    else [float("nan")]
+                )
+                self.channel_variables.extend([name] * len(levels))
+                channel_levels.extend(levels)
+                level_indices.extend(range(len(levels)))
+            self.channel_levels = torch.tensor(channel_levels, dtype=torch.float32)
+            self.channel_level_indices = torch.tensor(level_indices, dtype=torch.long)
+            self.vars_grid_types = {
+                name: get_grid_type_from_var(reference, name) for name in all_variables
+            }
+            self.grid_types = list(dict.fromkeys(self.vars_grid_types.values()))
+            coords = [get_coords_as_tensor(reference, grid_type=grid) for grid in self.grid_types]
 
-        grid_types = [get_grid_type_from_var(ds, var) for var in all_variables]
-        self.vars_grid_types: Dict[str, Any] = dict(zip(all_variables, grid_types))
-        self.grid_types: np.ndarray = np.unique(grid_types)
-
-        self.grid_types_vars: Dict[Any, List[str]] = invert_dict(self.vars_grid_types)
-        for var, gtype in zip(all_variables, grid_types):
-            self.grid_types_vars[gtype].append(var)
+        self.grid_types_vars = invert_dict(self.vars_grid_types)
 
         unique_files = np.unique(np.array(all_files))
 
@@ -570,9 +408,6 @@ class BaseDataset(Dataset):
         self.mapping: Dict[int, Dict[Any, Any]] = {}
         if self.single_source:
             # Single-source: build a shared mapping at the highest zoom and reuse across zooms.
-            coords = [
-                get_coords_as_tensor(ds, grid_type=grid_type) for grid_type in self.grid_types
-            ]
             mapping_hr = dict(
                 zip(self.grid_types, [mapping_fcn(coords_, max(self.zooms))[max(self.zooms)] for coords_ in coords])
             )
@@ -736,18 +571,17 @@ class BaseDataset(Dataset):
         data: torch.Tensor,
     ) -> torch.Tensor:
         """Broadcast and merge a temporal mask into a field mask."""
-        if data.ndim != 5:
-            raise ValueError(f"Expected unbatched field data with 5 dims, got {tuple(data.shape)}.")
+        if data.ndim != 4:
+            raise ValueError(f"Expected unbatched field data with 4 dims, got {tuple(data.shape)}.")
         if time_step_mask.numel() != data.shape[1]:
             raise ValueError(
                 f"Time-step mask length {time_step_mask.numel()} does not match "
                 f"field time length {data.shape[1]}."
             )
-        temporal = time_step_mask.view(1, -1, 1, 1, 1).expand(
+        temporal = time_step_mask.view(1, -1, 1, 1).expand(
             data.shape[0],
             data.shape[1],
             data.shape[2],
-            data.shape[3],
             1,
         )
         if existing_mask is None:
@@ -786,18 +620,17 @@ class BaseDataset(Dataset):
         data: torch.Tensor,
     ) -> torch.Tensor:
         """Broadcast and merge a per-variable mask into a field mask."""
-        if data.ndim != 5:
-            raise ValueError(f"Expected unbatched field data with 5 dims, got {tuple(data.shape)}.")
+        if data.ndim != 4:
+            raise ValueError(f"Expected unbatched field data with 4 dims, got {tuple(data.shape)}.")
         if variable_mask.numel() != data.shape[0]:
             raise ValueError(
                 f"Variable mask length {variable_mask.numel()} does not match "
                 f"field variable count {data.shape[0]}."
             )
-        per_variable = variable_mask.view(-1, 1, 1, 1, 1).expand(
+        per_variable = variable_mask.view(-1, 1, 1, 1).expand(
             data.shape[0],
             data.shape[1],
             data.shape[2],
-            data.shape[3],
             1,
         )
         if existing_mask is None:
@@ -978,128 +811,56 @@ class BaseDataset(Dataset):
         mapping_zoom: int,
         zoom: int,
         drop_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """
-        Extract data, time values, and masks for a given patch.
-
-        :param ds: Input xarray dataset.
-        :param patch_idx: Patch index within the zoom grid.
-        :param variables_sample: Variables to extract for this sample.
-        :param mapping: Mapping dictionary for grid transforms.
-        :param mapping_zoom: Zoom level of the mapping source.
-        :param zoom: Zoom level of the requested data.
-        :param drop_mask: Optional dropout mask tensor of shape ``(v, t, n)``. A legacy
-            leading singleton dimension is also accepted internally.
-        :return: Tuple ``(data_g, drop_mask, depth_values)`` where ``data_g`` is a tensor of
-            shape ``(v, t, n, d, f)`` (matching the ``(b, v, t, n, d, f)`` base shape with
-            ``b`` handled by the caller), ``drop_mask`` is a tensor of shape
-            ``(v, t, n, d, 1)``, and ``depth_values`` is the sampled level coordinate
-            for the group when present.
-        """
-        # Fetch raw patch indices
-        drop_mask_ = drop_mask.clone() if drop_mask is not None else None
-        if drop_mask_ is not None:
-            # Accept (t, n), (v, t, n), or (1, v, t, n), then normalize to (v, t, n).
-            if drop_mask_.ndim == 4:
-                if drop_mask_.shape[0] != 1:
-                    raise ValueError(
-                        f"Expected drop_mask leading batch dim to be 1, got shape {tuple(drop_mask_.shape)}"
-                    )
-                drop_mask_ = drop_mask_.squeeze(0)
-            if drop_mask_.ndim == 2:
-                drop_mask_ = drop_mask_.unsqueeze(0)
-            if drop_mask_.ndim != 3:
-                raise ValueError(
-                    f"Expected drop_mask to have 2, 3, or 4 dims, got shape {tuple(drop_mask_.shape)}"
-                )
-            drop_mask_ = drop_mask_.to(dtype=torch.bool)
-
-        patch_dim_candidates = [d for d in ds.dims if "cell" in d or "ncells" in d]
-        patch_dim = patch_dim_candidates[0] if patch_dim_candidates else None
-
-        data_g = []
-        depth_values = None
-        for grid_type, variables_grid_type in self.grid_types_vars.items():
-            variables = [var for var in variables_sample if var in variables_grid_type]
-            if not variables:
-                continue
-
-            mapping = mapping[grid_type]
-
-            patch_indices = self.get_indices_from_patch_idx(zoom, patch_idx)
-
-            mask = get_mapping_weights(mapping)[..., 0].view(1, 1, -1, 1, 1)
-
-            # Map indices differently depending on whether we are projecting from a higher zoom.
-            post_map = mapping_zoom > zoom or (patch_dim is None and mapping_zoom >= zoom)
-            if post_map:
-                indices = mapping['indices'][..., [0]].reshape(-1, 4 ** (mapping_zoom - zoom))
-
-            else:
-                indices = mapping['indices'][..., [0]]
-                mask = mask[:, :, patch_indices]
-
-                if drop_mask_ is not None:
-                    drop_mask_ = drop_mask_[..., patch_indices]
-
-            ds_variables = ds[variables]
-            arr = ds_variables.to_array().to_numpy()
+        channel_indices: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Read fields as (variable channel, time, cell, feature) in variable-major order."""
+        patch_dim = next((dim for dim in ds.dims if "cell" in dim), None)
+        post_map = mapping_zoom > zoom or patch_dim is None
+        patch_indices = self.get_indices_from_patch_idx(zoom, patch_idx)
+        fields, weights = [], []
+        for variable in variables_sample:
+            grid_mapping = mapping[self.vars_grid_types[variable]]
+            field = ds[variable]
+            is_profile = "level" in field.dims
+            leading_dims = ("time", "level") if is_profile else ("time",)
+            arr = field.transpose(*leading_dims, ...).to_numpy()
             if arr.dtype == np.float64:
                 arr = arr.astype(np.float32, copy=False)
-            # Normalize in raw array layout first.
-            data_g = torch.from_numpy(arr).unsqueeze(dim=-1)
+            values = torch.from_numpy(arr).unsqueeze(-1)
             if self.normalize_data:
-                for k, variable in enumerate(variables):
-                    data_g[k] = self.var_normalizers[zoom][variable].normalize(data_g[k])
+                values = self.var_normalizers[zoom][variable].normalize(values)
+            values = values.transpose(0, 1) if is_profile else values.unsqueeze(0)
+            values = values.reshape(*values.shape[:2], -1, 1)
+            if patch_dim is None:
+                values = values[:, :, grid_mapping["indices"][..., 0].reshape(-1)]
+            coverage = get_mapping_weights(grid_mapping)[..., 0]
+            if not post_map:
+                coverage = coverage[patch_indices]
+            weights.append(coverage.reshape(1, 1, -1, 1).expand_as(values))
+            fields.append(values)
 
-            if 'level' not in ds_variables.dims:
-                data_g = data_g.unsqueeze(dim=2)
-            else:
-                depth_values = self._resolve_depth_values(ds_variables["level"].values)
-
-            data_g = data_g.transpose(2,3)
-
-            if not patch_dim and post_map:
-                data_g = data_g[:, :, indices.view(-1), :, :]
-
-        if drop_mask_ is not None and mask.dtype != torch.bool:
-            drop_mask_expanded = drop_mask_.unsqueeze(dim=-1).unsqueeze(dim=-1)
-            mask = (1 - drop_mask_expanded.to(mask.dtype)) * mask
-            mask = mask.expand_as(data_g)
-
-        elif drop_mask_ is not None:
-            mapping_mask = mask.expand_as(data_g)
-            drop_mask_expanded = drop_mask_.unsqueeze(dim=-1).unsqueeze(dim=-1).expand_as(mapping_mask)
-            mask = torch.logical_and(mapping_mask, torch.logical_not(drop_mask_expanded))
-
-        else:
-            mask = None
-
-        # Treat NaNs as masked values and zero them out before zoom transforms.
-        nan_mask = torch.isnan(data_g)
-        if nan_mask.any():
-            data_g = data_g.clone()
-            data_g[nan_mask] = 0
-
-            if mask is None:
-                mask = torch.logical_not(nan_mask)
-            elif mask.dtype == torch.bool:
-                mask = torch.logical_and(mask, torch.logical_not(nan_mask))
-            else:
-                mask = mask * torch.logical_not(nan_mask).to(mask.dtype)
-        
-        if mask is not None and not (mask == False).any():
-            mask = mask.expand_as(data_g)
-        data_g, mask = to_zoom(data_g, mapping_zoom, zoom, mask=mask, binarize_mask=self.output_binary_mask)
-
+        data = torch.cat(fields)
+        coverage = torch.cat(weights)
+        if channel_indices is not None:
+            data = data.index_select(0, channel_indices)
+            coverage = coverage.index_select(0, channel_indices)
+        valid = torch.isfinite(data)
+        data = data.masked_fill(~valid, 0)
+        if drop_mask is not None:
+            spatial_mask = drop_mask if post_map else drop_mask[..., patch_indices]
+            valid = valid & ~spatial_mask.unsqueeze(-1)
+        weights_for_zoom = coverage * valid
+        data, mask = to_zoom(
+            data, mapping_zoom, zoom, mask=weights_for_zoom,
+            binarize_mask=self.output_binary_mask,
+        )
         if post_map:
-            data_g = data_g[:, :, patch_indices]
-            mask = mask[:, :, patch_indices] if mask is not None else None
+            data = data[:, :, patch_indices]
+            mask = mask[:, :, patch_indices]
+        if mask.dtype == torch.bool:
+            mask = ~mask
+        return data, mask
 
-        if mask is not None:
-            mask = torch.logical_not(mask[...,[0]]) if mask.dtype==torch.bool else mask[...,[0]]
-
-        return data_g, mask, depth_values
 
     def _decode_time_values(self, ds: xr.Dataset) -> np.ndarray:
         """
@@ -1152,7 +913,7 @@ class BaseDataset(Dataset):
         return torch.stack((day_fraction, year_fraction), dim=-1).to(torch.float32)
 
     def _resolve_depth_values(self, level_values: Any) -> torch.Tensor:
-        depth_values = torch.as_tensor(level_values, dtype=torch.float32)
+        depth_values = torch.tensor(np.array(level_values, copy=True), dtype=torch.float32)
         if self.overwrite_depths is None:
             return depth_values
 
@@ -1217,59 +978,13 @@ class BaseDataset(Dataset):
 
    #def get_masks_zooms(self, grid_type):
 
-    def get_mask(
-        self,
-        ng: int,
-        nt: int,
-        n: int,
-        p_dropout: float = 0,
-        p_drop_groups: float = 0,
-        p_drop_time_steps: float = 0,
-        n_drop_groups: int = -1,
-    ) -> torch.Tensor:
-        """
-        Build a dropout mask over variables, time, and space.
-
-        :param ng: Number of variables (``v`` dimension).
-        :param nt: Number of timesteps (``t`` dimension).
-        :param n: Number of spatial points (``n`` dimension).
-        :param p_dropout: Base dropout probability.
-        :param p_drop_groups: Probability of dropping entire variable groups.
-        :param p_drop_time_steps: Probability of dropping entire timesteps.
-        :param n_drop_groups: Number of variable groups to keep (or -1 for all).
-        :return: Boolean mask tensor of shape ``(v, t, n)`` aligned to the
-            ``(b, v, t, n, d, f)`` base shape (with ``b, d, f`` handled elsewhere).
-        """
-        drop_groups = torch.rand(1) < p_drop_groups
-        drop_timesteps = torch.rand(1) < p_drop_time_steps
-        drop_mask = torch.zeros((ng, nt, n), dtype=bool)
-
-        if self.random_p and drop_groups:
-            p_dropout = skewed_random_p(ng, exponent=self.skewness_exp, max_p=p_dropout)
-        elif self.random_p:
+    def get_mask(self, n_variables: int, nt: int, n: int, p_dropout: float) -> torch.Tensor:
+        """Draw one spatial and temporal dropout mask shared across channels."""
+        if self.random_p:
             p_dropout = skewed_random_p(1, exponent=self.skewness_exp, max_p=p_dropout)
-        else:
-            p_dropout = torch.tensor(p_dropout)
+        return (torch.rand(nt, n) < p_dropout).expand(n_variables, -1, -1)
 
-        if p_dropout > 0 and not drop_groups and not drop_timesteps:
-            drop_mask_p = (torch.rand((nt, n)) < p_dropout).bool()
-            drop_mask[:, drop_mask_p] = True
-
-        elif p_dropout > 0 and drop_groups:
-            drop_mask_p = (torch.rand((ng, nt, n)) < p_dropout.view(-1, 1, 1)).bool()
-            drop_mask[drop_mask_p] = True
-
-        elif p_dropout > 0 and drop_timesteps:
-            drop_mask_p = (torch.rand(nt) < p_dropout).bool()
-            drop_mask[:, drop_mask_p] = True
-
-        if n_drop_groups != -1 and n_drop_groups < ng:
-            not_drop_vars = torch.randperm(ng)[:(ng - n_drop_groups)]
-            drop_mask[not_drop_vars] = (drop_mask[not_drop_vars] * 0).bool()
-
-        return drop_mask
-  
-    def _finalize_group(
+    def _finalize_fields(
         self,
         data_source: Mapping[int, torch.Tensor],
         data_target: Mapping[int, torch.Tensor],
@@ -1278,16 +993,16 @@ class BaseDataset(Dataset):
         hr_dopout: bool,
     ) -> Tuple[Any, Any, Dict[int, Dict[str, Any]], Dict[int, Dict[str, Any]], Dict[int, torch.Tensor]]:
         """
-        Finalize group data by applying masks, reshaping, and zoom transforms.
+        Finalize field data by applying masks, reshaping, and zoom transforms.
 
-        :param data_source: Mapping from zoom to source tensor of shape ``(v, t, n, d, f)``.
-        :param data_target: Mapping from zoom to target tensor of shape ``(v, t, n, d, f)``.
-        :param mask_mapping_zooms: Mapping from zoom to mask tensor of shape ``(v, t, n, d, f)``.
+        :param data_source: Mapping from zoom to source tensor of shape ``(v, t, n, f)``.
+        :param data_target: Mapping from zoom to target tensor of shape ``(v, t, n, f)``.
+        :param mask_mapping_zooms: Mapping from zoom to mask tensor of shape ``(v, t, n, f)``.
         :param patch_index_zooms: Mapping from zoom to scalar patch-index tensors.
         :param hr_dopout: Whether high-resolution dropout is active.
         :return: Tuple ``(data_source, data_target, sample_configs, mask_mapping_zooms)`` where
-            data tensors remain unbatched as ``(v, t, n, d, f)`` (or
-            ``(1, t, n, 1, f)`` when ``variables_as_features`` is enabled).
+            data tensors remain unbatched as ``(v, t, n, f)`` (or
+            ``(1, t, n, f)`` when ``variables_as_features`` is enabled).
         """
         sample_configs_source = copy.deepcopy(self.sampling_zooms)
         sample_configs_target = copy.deepcopy(self.sampling_zooms_target)
@@ -1358,13 +1073,13 @@ class BaseDataset(Dataset):
                     data_source[zoom][mask_zoom.expand_as(data_source[zoom])] = 0
 
             if self.variables_as_features:
-                data_source[zoom] = rearrange(data_source[zoom], 'v t n d f -> 1 t n 1 (v d f)')
-                data_target[zoom] = rearrange(data_target[zoom], 'v t n d f -> 1 t n 1 (v d f)')
+                data_source[zoom] = rearrange(data_source[zoom], 'v t n f -> 1 t n (v f)')
+                data_target[zoom] = rearrange(data_target[zoom], 'v t n f -> 1 t n (v f)')
 
                 if mask_mapping_zooms[zoom] is None:
                     mask_mapping_zooms[zoom] = torch.zeros_like(data_source[zoom],dtype=bool)
                 else:
-                    mask_mapping_zooms[zoom] = rearrange(mask_mapping_zooms[zoom], 'v t n d f -> 1 t n 1 (v d f)')
+                    mask_mapping_zooms[zoom] = rearrange(mask_mapping_zooms[zoom], 'v t n f -> 1 t n (v f)')
             else:
                 if mask_mapping_zooms[zoom] is None:
                     mask_mapping_zooms[zoom] = torch.zeros_like(data_source[zoom],dtype=bool)
@@ -1421,93 +1136,33 @@ class BaseDataset(Dataset):
     def __getitem__(
         self,
         index: int,
-    ) -> Tuple[List[Any], List[Any], List[Any], List[Dict[str, Any]], Dict[int, torch.Tensor]]:
-        """
-        Fetch a single dataset sample by index.
-
-        :param index: Dataset index to retrieve.
-        :return: Tuple ``(sources, targets, masks, embeddings, patch_index_zooms)`` where
-            ``sources`` and ``targets`` are lists of per-group zoom mappings to tensors of
-            shape ``(v, t, n, d, f)`` (or ``(1, t, n, 1, f)`` when variables are folded
-            into features), ``masks`` follow the same shape, ``embeddings`` holds per-group
-            tensors such as ``VariableEmbedder`` of shape ``(v,)``, ``GroupDepthEmbedder`` as
-            ``(group_id, depth_ids)``, ``TimeEmbedder`` of shape ``(t,)``, and
-            ``TimeProgressEmbedder`` of shape ``(t, 2)``, and
-            ``patch_index_zooms`` maps zoom to scalar tensors.
-        """
-        selected_vars = {}
-        selected_var_ids = {}
-        selected_mask_indices = {}
-
-        var_indices = {}
-        group_keys = list(self.variables_by_group.keys())
-        # Sample variables per group to build a compact input for this item.
-        running_var_offset = 0
-        for group in group_keys:
-            variables = self.variables_by_group[group]
-            if group == 'embedding_1D':
-                sample_size = len(variables)
-            else:
-                sample_size = len(variables) if self.n_sample_variables == -1 else min(self.n_sample_variables, len(variables))
-            var_indices[group] = np.arange(len(variables))
-
-            if sample_size != len(variables):
-                var_indices[group] = np.random.choice(var_indices[group], sample_size, replace=False)
-
-            selected_vars[group] = np.array(variables)[var_indices[group]]
-            selected_var_ids[group] = np.array(
-                [self.all_variable_ids[var_name] for var_name in selected_vars[group]], dtype=np.int64
-            )
-            if group in ('embedding', 'embedding_1D'):
-                selected_mask_indices[group] = np.array([], dtype=np.int64)
-            else:
-                selected_mask_indices[group] = np.arange(
-                    running_var_offset,
-                    running_var_offset + len(selected_vars[group]),
-                )
-                running_var_offset += len(selected_vars[group])
-            
-
-        hr_dopout = self.p_dropout > 0 and torch.rand(1) > (self.p_dropout_all)
+    ) -> Tuple[Dict[int, torch.Tensor], Dict[int, torch.Tensor], Dict[int, torch.Tensor], Dict[str, Any], Dict[int, torch.Tensor]]:
+        """Load a sample with one field, target, and mask per zoom."""
+        n_channels = len(self.channel_variables)
+        channel_ids = torch.arange(n_channels)
+        if 0 < self.n_sample_variables < n_channels:
+            channel_ids = torch.randperm(n_channels)[: self.n_sample_variables].sort().values
+        selected_names = [self.channel_variables[idx] for idx in channel_ids.tolist()]
+        selected_variables = list(dict.fromkeys(selected_names))
+        selected_variable_set = set(selected_variables)
+        loaded_ids = [
+            idx for idx, variable in enumerate(self.channel_variables) if variable in selected_variable_set
+        ]
+        positions = {channel: idx for idx, channel in enumerate(loaded_ids)}
+        channel_indices = torch.tensor([positions[idx] for idx in channel_ids.tolist()])
+        hr_dopout = self.p_dropout > 0 and torch.rand(1) > self.p_dropout_all
         time_step_masks = self._generate_time_step_masks()
-        variable_masks_groups = []
-        for group in group_keys:
-            if group in ('embedding', 'embedding_1D'):
-                variable_masks_groups.append({})
-                continue
-            group_zooms = [zoom for zoom in self.zooms if zoom in self.group_zooms[group]]
-            variable_masks_groups.append(
-                self._generate_variable_masks(len(selected_vars[group]), group_zooms)
-            )
-
-        # Only build a global dropout mask when a single source ensures shared indexing.
+        variable_masks = self._generate_variable_masks(len(channel_ids))
+        drop_mask_input = None
         if self.single_source and hr_dopout:
             nt = 1 + self.max_time_step_future + self.max_time_step_past
-            total_vars = sum(
-                len(selected_vars[group])
-                for group in selected_vars.keys()
-                if group not in ('embedding', 'embedding_1D')
-            )
             drop_mask_input = self.get_mask(
-                total_vars,
-                nt,
-                self.indices[max(self.zooms)].size,
-                self.p_dropout,
-                self.p_drop_groups,
-                self.n_drop_groups,
+                len(channel_ids), nt, self.indices[max(self.zooms)].size, self.p_dropout
             )
-        else:
-            drop_mask_input = None
-            if self.p_dropout > 0:
-                UserWarning('Multi-source input does not support global dropout')
 
-       
-        source_zooms_groups = [{} for _ in group_keys]
-        target_zooms_groups = [{} for _ in group_keys]
-        data_time_zooms_emb = {}
-        time_progress_zooms_emb = {}
-        mask_mapping_zooms_groups = [{} for _ in group_keys]
-        depth_values_groups = [{} for _ in group_keys]
+        source_fields, target_fields, masks = {}, {}, {}
+        time_values, time_progress = {}, {}
+        static_fields, forcing_fields = {}, {}
         patch_index_zooms = {}
 
         loaded = False
@@ -1534,18 +1189,6 @@ class BaseDataset(Dataset):
             else:
                 drop_mask_zoom = None
 
-            drop_mask_zoom_groups = []
-            if drop_mask_zoom is None:
-                drop_mask_zoom_groups = [None for _ in group_keys]
-            else:
-                for group in group_keys:
-                    if group in ('embedding', 'embedding_1D'):
-                        drop_mask_zoom_groups.append(None)
-                    else:
-                        drop_mask_zoom_groups.append(
-                            drop_mask_zoom[selected_mask_indices[group]].unsqueeze(0)
-                        )
-    
             start_times_source = np.array(time_indices) - self.sampling_zooms[zoom]['n_past_ts'] 
             end_times_source = np.array(time_indices) + self.sampling_zooms[zoom]['n_future_ts']
 
@@ -1591,11 +1234,11 @@ class BaseDataset(Dataset):
                     zoom,
                 )
 
-            data_time_zooms_emb[zoom] = torch.as_tensor(
+            time_values[zoom] = torch.as_tensor(
                 np.array(ds_emb_zoom.time.values, copy=True),
                 dtype=torch.float32,
             ).reshape(-1)
-            time_progress_zooms_emb[zoom] = self._get_time_progress(ds_emb_zoom)
+            time_progress[zoom] = self._get_time_progress(ds_emb_zoom)
             
             target_window_differs = (
                 self.target_time_shift != 0
@@ -1627,191 +1270,66 @@ class BaseDataset(Dataset):
             else:
                 ds_target_zoom = None
 
-            for group_idx, group in enumerate(group_keys):
-                if zoom not in self.group_zooms[group]:
-                    continue
-      
-                if group == 'embedding_1D':
-                    source_zooms_groups[group_idx][zoom] = self.get_forcing_data(
-                        ds_source,
-                        time_indices_emb,
-                        selected_vars[group],
-                        zoom,
-                    )
-                    target_zooms_groups[group_idx][zoom] = None
-                    mask_mapping_zooms_groups[group_idx][zoom] = None
-                    continue
+            source, mask = self.get_data(
+                ds_source_zoom, patch_index, selected_variables, self.mapping[mapping_zoom],
+                mapping_zoom, zoom, drop_mask_zoom, channel_indices,
+            )
+            mask = self._merge_time_step_mask(mask, time_step_masks[zoom], source)
+            masks[zoom] = self._merge_variable_mask(mask, variable_masks[zoom], source)
+            source_fields[zoom] = source
+            if ds_target_zoom is None:
+                target_fields[zoom] = source.clone() if drop_mask_zoom is None else self.get_data(
+                    ds_source_zoom, patch_index, selected_variables, self.mapping[mapping_zoom],
+                    mapping_zoom, zoom, channel_indices=channel_indices,
+                )[0]
+            else:
+                target_fields[zoom] = self.get_data(
+                    ds_target_zoom, patch_index, selected_variables, self.mapping[mapping_zoom],
+                    mapping_zoom, zoom, channel_indices=channel_indices,
+                )[0]
 
-                group_source_zoom = ds_emb_zoom if group == 'embedding' else ds_source_zoom
-                data_source, drop_mask_zoom_group, depth_values = self.get_data(
-                    group_source_zoom,
-                    patch_index,
-                    selected_vars[group],
-                    self.mapping[mapping_zoom],
-                    mapping_zoom,
-                    zoom,
-                    drop_mask=None if group == 'embedding' else drop_mask_zoom_groups[group_idx],
+            if self.static_variables:
+                static, _ = self.get_data(
+                    ds_emb_zoom, patch_index, self.static_variables, self.mapping[mapping_zoom],
+                    mapping_zoom, zoom,
                 )
-                if group != 'embedding':
-                    drop_mask_zoom_group = self._merge_time_step_mask(
-                        drop_mask_zoom_group,
-                        time_step_masks[zoom],
-                        data_source,
-                    )
-                    drop_mask_zoom_group = self._merge_variable_mask(
-                        drop_mask_zoom_group,
-                        variable_masks_groups[group_idx][zoom],
-                        data_source,
-                    )
-
-                # Static and one-dimensional embeddings are source-only and are
-                # not returned as target groups.
-                if ds_target is not None and group != 'embedding':
-                    data_target, _, _ = self.get_data(
-                        ds_target_zoom,
-                        patch_index,
-                        selected_vars[group],
-                        self.mapping[mapping_zoom],
-                        mapping_zoom,
-                        zoom,
-                    )
-                else:
-                    data_target = None
-
-                source_zooms_groups[group_idx][zoom] = data_source
-                target_zooms_groups[group_idx][zoom] = data_target
-                mask_mapping_zooms_groups[group_idx][zoom] = drop_mask_zoom_group
-                if depth_values is not None:
-                    depth_values_groups[group_idx][zoom] = depth_values
-
+                static_fields[zoom] = rearrange(static, "v t n f -> t n (v f)")
+            if self.forcing_variables:
+                forcing_fields[zoom] = self.get_forcing_data(
+                    ds_source, time_indices_emb, self.forcing_variables, zoom,
+                )
             patch_index_zooms[zoom] = torch.tensor(patch_index)
-            
-        
+
         if not self.load_into_memory:
             ds_source.close()
             if ds_target is not None and ds_target is not ds_source:
                 ds_target.close()
 
-        source_zooms_groups_out = []
-        target_zooms_groups_out = []
-        mask_zooms_groups = []
-        emb_groups = []
+        source_fields, target_fields, self.sample_configs_source, self.sample_configs_target, masks = (
+            self._finalize_fields(source_fields, target_fields, masks, patch_index_zooms, hr_dopout)
+        )
+        variable_ids = torch.zeros(1, dtype=torch.long) if self.variables_as_features else channel_ids
+        emb = {
+            "variables_sampled": variable_ids,
+            "VariableEmbedder": variable_ids,
+            "MGEmbedder": variable_ids,
+            "variable_names_sampled": selected_names,
+            "pressure_levels": self.channel_levels[channel_ids],
+            "level_indices": self.channel_level_indices[channel_ids],
+            "PressureLevelEmbedder": self.channel_levels[channel_ids],
+            "TimeEmbedder": time_values,
+            "TimeProgressEmbedder": time_progress,
+            "TimeIndexEmbedder": time_progress,
+        }
+        if static_fields:
+            emb["StaticVariableEmbedder"] = static_fields
+        if forcing_fields:
+            emb["ForcingEmbedder"] = forcing_fields
 
-        emb = {}
-        StaticVariableEmbedder = None
-        ForcingEmbedder = None
-        # emb['DensityEmbedder'] = torch.tensor([selected_var_ids[group] for group in group_keys])
-        for group_idx, group in enumerate(group_keys):
-            if group == 'embedding': 
-                # Extract static embeddings once so they can be attached to other groups.
-                StaticVariableEmbedder = source_zooms_groups[group_idx]
-                StaticVariableEmbedder = {
-                    zoom: rearrange(tensor, 'v t n d f -> t n (v d f)')
-                    for zoom, tensor in StaticVariableEmbedder.items()
-                }
-            elif group == 'embedding_1D':
-                ForcingEmbedder = source_zooms_groups[group_idx]
-
-        for group_idx, group in enumerate(group_keys):
-            if group not in ('embedding', 'embedding_1D'):
-                source_zooms, target_zooms, sample_configs_source, sample_configs_target, mask_group = self._finalize_group(
-                    source_zooms_groups[group_idx],
-                    target_zooms_groups[group_idx],
-                    mask_mapping_zooms_groups[group_idx],
-                    patch_index_zooms,
-                    hr_dopout
-                )
-                source_zooms_groups_out.append(source_zooms)
-                target_zooms_groups_out.append(target_zooms)
-                mask_zooms_groups.append(mask_group)
-
-                if not source_zooms:
-                    emb_groups.append({})
-                    continue
-
-                emb_group = emb.copy()
-                group_id = torch.tensor(self.embed_group_ids[group], dtype=torch.long)
-                max_zoom = max(source_zooms.keys())
-                depth_ids = torch.arange(source_zooms[max_zoom].shape[-2], dtype=torch.long)
-                emb_group['variables_sampled'] = torch.tensor(list(var_indices[group]))
-                emb_group['VariableEmbedder'] = torch.tensor(selected_var_ids[group])
-                emb_group['variable_names_sampled'] = [str(var_name) for var_name in selected_vars[group]]
-                emb_group['GroupDepthEmbedder'] = (group_id, depth_ids)
-                emb_group['MGEmbedder'] = emb_group['VariableEmbedder']
-                if depth_values_groups[group_idx]:
-                    emb_group['PressureLevelEmbedder'] = depth_values_groups[group_idx].get(
-                        max_zoom,
-                        next(iter(depth_values_groups[group_idx].values())),
-                    )
-                else:
-                    emb_group['PressureLevelEmbedder'] = torch.empty([])
-
-                if StaticVariableEmbedder is not None:
-                    emb_group['StaticVariableEmbedder'] = StaticVariableEmbedder
-
-                if ForcingEmbedder is not None:
-                    emb_group['ForcingEmbedder'] = ForcingEmbedder
-
-                    
-                emb_group['TimeEmbedder'] = {
-                    zoom: data_time_zooms_emb[zoom] for zoom in data_time_zooms_emb.keys()
-                }
-                emb_group['TimeProgressEmbedder'] = {
-                    zoom: time_progress_zooms_emb[zoom] for zoom in time_progress_zooms_emb.keys()
-                }
-                emb_group['TimeIndexEmbedder'] = emb_group['TimeProgressEmbedder']
-                emb_groups.append(emb_group)
-        
-            source_zooms_groups_out_ = {}
-            target_zooms_groups_out_ = {}
-            mask_zooms_groups_ = {}
-
-        if self.variables_as_features and source_zooms_groups_out:
-            source_combined_zooms = sorted(
-                set().union(*(group.keys() for group in source_zooms_groups_out if group))
-            )
-            target_combined_zooms = sorted(
-                set().union(*(group.keys() for group in target_zooms_groups_out if group))
-            )
-            mask_combined_zooms = sorted(
-                set().union(*(group.keys() for group in mask_zooms_groups if group))
-            )
-            for zoom in source_combined_zooms:
-                source_groups_zoom = [group[zoom] for group in source_zooms_groups_out if zoom in group]
-                source_zooms_groups_out_[zoom] = torch.concat(source_groups_zoom, dim=-1)
-
-            for zoom in target_combined_zooms:
-                target_groups_zoom = [group[zoom] for group in target_zooms_groups_out if zoom in group]
-                target_zooms_groups_out_[zoom] = torch.concat(target_groups_zoom, dim=-1)
-
-            for zoom in mask_combined_zooms:
-                mask_groups_zoom = [group[zoom] for group in mask_zooms_groups if zoom in group]
-                mask_zooms_groups_[zoom] = torch.concat(mask_groups_zoom, dim=-1)
-
-            reference_zoom = max(source_zooms_groups_out_.keys())
-            emb = {'TimeEmbedder': emb_groups[0]['TimeEmbedder'],
-                    'TimeProgressEmbedder': emb_groups[0]['TimeProgressEmbedder'],
-                    'PressureLevelEmbedder': emb_groups[0]['PressureLevelEmbedder'],
-                    'TimeIndexEmbedder': emb_groups[0]['TimeIndexEmbedder'],
-                    'VariableEmbedder': torch.zeros(source_zooms_groups_out_[reference_zoom].shape[0], dtype=torch.long)}
-            if 'StaticVariableEmbedder' in emb_groups[0]:
-                emb['StaticVariableEmbedder'] = emb_groups[0]['StaticVariableEmbedder']
-            if 'ForcingEmbedder' in emb_groups[0]:
-                emb['ForcingEmbedder'] = emb_groups[0]['ForcingEmbedder']
-
-            emb_groups = [emb]
-            source_zooms_groups_out = [source_zooms_groups_out_]
-            target_zooms_groups_out = [target_zooms_groups_out_]
-            mask_zooms_groups = [mask_zooms_groups_]
-        
-        self.sample_configs_source = sample_configs_source if 'sample_configs_source' in locals() else copy.deepcopy(self.sampling_zooms)
-        self.sample_configs_target = sample_configs_target if 'sample_configs_target' in locals() else copy.deepcopy(self.sampling_zooms_target)
         self.sample_configs_emb = _build_sample_configs_emb(self.sampling_zooms, self.sampling_times_emb)
-        for key, value in patch_index_zooms.items():
-            if key in self.sample_configs_emb:
-                self.sample_configs_emb[key]['patch_index'] = value
-
-        return source_zooms_groups_out, target_zooms_groups_out, mask_zooms_groups, emb_groups, patch_index_zooms
+        for zoom, patch_index in patch_index_zooms.items():
+            self.sample_configs_emb[zoom]["patch_index"] = patch_index
+        return source_fields, target_fields, masks, emb, patch_index_zooms
 
 
     def __len__(self) -> int:

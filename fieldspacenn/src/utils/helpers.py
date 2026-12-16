@@ -279,8 +279,7 @@ def expand_tensor(tensor: torch.Tensor, dims: int = 5, keep_dims: Optional[Seque
             "v": 1,
             "t": 2,
             "s": 3,
-            "d": 4,
-            "c": 5
+            "c": 4
         }
     else:
         dim_dict = {

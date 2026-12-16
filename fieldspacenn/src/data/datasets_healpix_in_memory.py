@@ -249,13 +249,10 @@ class InMemoryHealPixLoader(HealPixLoader):
         return np.concatenate(windows)
 
     def _active_variables(self, zoom: int, target: bool) -> Set[str]:
-        variables: Set[str] = set()
-        for group, group_variables in self.variables_by_group.items():
-            if zoom not in self.group_zooms[group]:
-                continue
-            if target and group in ("embedding", "embedding_1D"):
-                continue
-            variables.update(str(variable) for variable in group_variables)
+        variables = set(self.variables)
+        if not target:
+            variables.update(self.static_variables)
+            variables.update(self.forcing_variables)
         return variables
 
     def _required_file_subsets(self) -> Dict[str, Dict[str, Set[Any]]]:

@@ -89,53 +89,6 @@ def align_time_embeddings_to_tokens(
     return aligned_emb
 
 
-def add_depth_overlap_from_neighbor_patches(
-    x: torch.Tensor,
-    overlap: int = 1,
-    pad_mode: str = "zeros",  
-
-) -> torch.Tensor:
-    """
-    Add depth overlap between neighboring token patches.
-
-    :param x: Input tensor of shape ``(b, v, T, N, D, t, n, d, f)``.
-    :param overlap: Number of depth tokens to overlap.
-    :param pad_mode: Padding mode ("zeros" or "edge").
-    :return: Tensor with depth overlap applied.
-    """
-  
-    o = overlap
-    if o == 0:
-        return x
-
-    b, v, T, N, D, t, n, d, f = x.shape
-    assert o <= d, f"overlap={o} must be <= d={d}"
-
-    out = x.new_empty(b, v, T, N, D, t, n, d + 2 * o, f)
-
-    # center
-    out[..., o:o + d, :] = x
-
-    if D > 1:
-        out[:, :, :, :, 1:, :, :, :o] = x[:, :, :, :, :-1, :, :, d - o : d]
-        out[:, :, :, :, :-1, :, :, o + d :] = x[:, :, :, :, 1:, :, :, :o]
-
-    # boundaries
-    if pad_mode == "zeros":
-        out[:, :, :, :, 0,  :, :, :o] = 0
-        out[:, :, :, :, -1, :, :, o + d :] = 0
-
-    elif pad_mode == "edge":
-        left_edge  = x[:, :, :, :, 0,  :, :, :1].expand(b, v, T, N, t, n, o, f)
-        right_edge = x[:, :, :, :, -1, :, :, -1:].expand(b, v, T, N, t, n, o, f)
-        out[:, :, :, :, 0,  :, :, :o] = left_edge
-        out[:, :, :, :, -1, :, :, o + d :] = right_edge
-
-    else:
-        raise ValueError("pad_mode must be 'zeros' or 'edge'")
-
-    return out
-
 def add_time_overlap_from_neighbor_patches(
     x: torch.Tensor,
     overlap: int = 1,
@@ -145,7 +98,7 @@ def add_time_overlap_from_neighbor_patches(
     """
     Add time overlap between neighboring token patches.
 
-    :param x: Input tensor of shape ``(b, v, T, N, D, t, n, d, f)``.
+    :param x: Input tensor of shape ``(b, v, T, N, t, n, f)``.
     :param overlap: Number of time tokens to overlap.
     :param pad_mode: Padding mode ("zeros" or "edge").
     :return: Tensor with time overlap applied.
@@ -155,28 +108,28 @@ def add_time_overlap_from_neighbor_patches(
     if o == 0:
         return x
 
-    b, v, T, N, D, t, n, d, f = x.shape
+    b, v, T, N, t, n, f = x.shape
     assert o <= t, f"overlap={o} must be <= t={t}"
 
-    out = x.new_empty(b, v, T, N, D, t + 2 * o, n, d, f)
+    out = x.new_empty(b, v, T, N, t + 2 * o, n, f)
 
     # center
-    out[..., o:o + t,:,:,:] = x
+    out[:, :, :, :, o:o + t] = x
 
     if T > 1:
-        out[:, :, 1:, :, :, :o] = x[:, :, :-1, :, :, t - o : t]
-        out[:, :, :-1, :, :, o + t :] = x[:, :, 1:, :, :, :o]
+        out[:, :, 1:, :, :o] = x[:, :, :-1, :, t - o : t]
+        out[:, :, :-1, :, o + t :] = x[:, :, 1:, :, :o]
 
     # boundaries
     if pad_mode == "zeros":
-        out[:, :, 0, :, :,  :o] = 0
-        out[:, :, -1, :, :, o + t :] = 0
+        out[:, :, 0, :, :o] = 0
+        out[:, :, -1, :, o + t :] = 0
 
     elif pad_mode == "edge":
-        left_edge  = x[:, :, 0, :, :,  :1].expand(b, v, N, D, o, n, d, f)
-        right_edge = x[:, :, -1, :, :, -1:].expand(b, v, N, D, o, n, d, f)
-        out[:, :, 0, :, :,  :o] = left_edge
-        out[:, :, -1, :, :, o + t :] = right_edge
+        left_edge  = x[:, :, 0, :, :1].expand(b, v, N, o, n, f)
+        right_edge = x[:, :, -1, :, -1:].expand(b, v, N, o, n, f)
+        out[:, :, 0, :, :o] = left_edge
+        out[:, :, -1, :, o + t :] = right_edge
 
     else:
         raise ValueError("pad_mode must be 'zeros' or 'edge'")
@@ -220,8 +173,7 @@ class Tokenizer(nn.Module):
         token_zoom: int = -1,
         overlap_thickness: int = 0,
         grid_layers: Dict[str, GridLayer] = {},
-        token_len_time: int = 1,
-        token_len_depth: int = 1
+        token_len_time: int = 1
     ) -> None:
         """
         Initialize a tokenizer that groups grid points into tokens.
@@ -231,7 +183,6 @@ class Tokenizer(nn.Module):
         :param overlap_thickness: Overlap thickness for neighborhood tokens.
         :param grid_layers: Mapping from zoom string to GridLayer.
         :param token_len_time: Token length along time.
-        :param token_len_depth: Token length along depth.
         :return: None.
         """
                
@@ -267,11 +218,11 @@ class Tokenizer(nn.Module):
             self.token_fcn = self.get_token
         
         if len(input_zooms) > 0:
-            self.token_size: List[int] = [token_len_time, sum(self.features_zoom_w_overlap), token_len_depth]
+            self.token_size: List[int] = [token_len_time, sum(self.features_zoom_w_overlap)]
         else:
-            self.token_size = [token_len_time, 1, token_len_depth]
+            self.token_size = [token_len_time, 1]
 
-        self.pattern_tokens: str = 'b v (T t) N n (D d) f ->  b v T N D t n d f'
+        self.pattern_tokens: str = 'b v (T t) N n f ->  b v T N t n f'
 
     def get_features(self) -> Tuple[Dict[int, int], Dict[int, int]]:
         """
@@ -298,10 +249,10 @@ class Tokenizer(nn.Module):
         """
         Tokenize inputs without overlap.
 
-        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, d, f)``.
+        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, f)``.
         :param sample_configs: Sampling configuration dictionary.
         :param kwargs: Additional keyword arguments (unused).
-        :return: Tokenized tensor of shape ``(b, v, T, N, D, t, n, d, f)``.
+        :return: Tokenized tensor of shape ``(b, v, T, N, t, n, f)``.
         """
         return combine_zooms(x_zooms, out_zoom=self.token_zoom, zooms=self.input_zooms, sample_configs=sample_configs)
 
@@ -314,10 +265,10 @@ class Tokenizer(nn.Module):
         """
         Tokenize inputs with spatial overlap from neighbor patches.
 
-        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, d, f)``.
+        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, f)``.
         :param sample_configs: Sampling configuration dictionary.
         :param mask: Optional mask tensor.
-        :return: Tokenized tensor of shape ``(b, v, T, N, D, t, n, d, f)``.
+        :return: Tokenized tensor of shape ``(b, v, T, N, t, n, f)``.
         """
     
         x_out = []
@@ -329,7 +280,7 @@ class Tokenizer(nn.Module):
 
             x_out.append(x)
 
-        return torch.concat(x_out, dim=-3)
+        return torch.concat(x_out, dim=-2)
     
     def forward(
         self,
@@ -340,11 +291,11 @@ class Tokenizer(nn.Module):
         """
         Convert zoomed tensors into token sequences.
 
-        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, d, f)``,
+        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, f)``,
             or a single tensor with the same shape.
         :param sample_configs: Sampling configuration dictionary.
         :param mask: Optional mask tensor.
-        :return: Tokenized tensor of shape ``(b, v, T, N, D, t, n, d, f)``.
+        :return: Tokenized tensor of shape ``(b, v, T, N, t, n, f)``.
         """
         
         if self.token_size[1] > 1 or isinstance(x_zooms, Dict):
@@ -352,9 +303,9 @@ class Tokenizer(nn.Module):
                 x_zooms = {self.input_zooms[0]: x_zooms}
             x = self.token_fcn(x_zooms, sample_configs=sample_configs, mask=mask)
         else:
-            x = x_zooms.unsqueeze(dim=-3)
+            x = x_zooms.unsqueeze(dim=-2)
 
-        x = rearrange(x, self.pattern_tokens, t=self.token_size[0], n=self.token_size[1], d=self.token_size[2])
+        x = rearrange(x, self.pattern_tokens, t=self.token_size[0], n=self.token_size[1])
         return x
 
     def forward_with_residual(
@@ -371,7 +322,7 @@ class Tokenizer(nn.Module):
         slicing a projected or otherwise transformed processing tensor.
 
         :return: ``(processing_tokens, residual_tokens)`` in canonical token
-            layout ``(b, v, T, N, D, t, n, d, f)``.
+            layout ``(b, v, T, N, t, n, f)``.
         """
         if not isinstance(x_zooms, dict):
             if len(self.input_zooms) != 1:
@@ -397,26 +348,25 @@ class Tokenizer(nn.Module):
         for zoom in self.input_zooms:
             field = aligned_fields[zoom]
             if zoom < self.token_zoom:
-                field = refine_zoom(field, zoom, self.token_zoom).unsqueeze(-3)
+                field = refine_zoom(field, zoom, self.token_zoom).unsqueeze(-2)
             elif self.token_zoom == -1:
                 field = field.view(
-                    *field.shape[:3], 1, -1, *field.shape[-2:]
+                    *field.shape[:3], 1, -1, *field.shape[-1:]
                 )
             else:
                 field = field.view(
                     *field.shape[:3],
                     -1,
                     4 ** (zoom - self.token_zoom),
-                    *field.shape[-2:],
+                    *field.shape[-1:],
                 )
             residual_parts.append(field)
-        residual_source = torch.concat(residual_parts, dim=-3)
+        residual_source = torch.concat(residual_parts, dim=-2)
         residual = rearrange(
             residual_source,
             self.pattern_tokens,
             t=self.token_size[0],
             n=sum(self.features_zoom),
-            d=self.token_size[2],
         )
 
         if self.overlap_thickness == 0:
@@ -432,13 +382,12 @@ class Tokenizer(nn.Module):
                 zoom_patch_out=self.token_zoom,
             )
             processing_parts.append(field)
-        processing_source = torch.concat(processing_parts, dim=-3)
+        processing_source = torch.concat(processing_parts, dim=-2)
         processing = rearrange(
             processing_source,
             self.pattern_tokens,
             t=self.token_size[0],
             n=sum(self.features_zoom_w_overlap),
-            d=self.token_size[2],
         )
         return processing, residual
 
@@ -447,7 +396,7 @@ class EmbeddingFactor(nn.Module):
     """Adapt a field embedder into a compact dynamic Tucker factor.
 
     The embedder output already represents Tucker batch axes. Its canonical
-    ``(b, v, t, s, d, c)`` layout is compacted directly, without tokenization,
+    ``(b, v, t, s, c)`` layout is compacted directly, without tokenization,
     pooling, or resampling. Batch and channel are always retained; the other
     axes are retained only when declared by an embedder's ``keep_dims``.
     """
@@ -472,7 +421,7 @@ class EmbeddingFactor(nn.Module):
         active_dims = set(embedder.get_active_dims())
         self.factor_dims = (
             "b",
-            *(dim for dim in ("v", "t", "s", "d") if dim in active_dims),
+            *(dim for dim in ("v", "t", "s") if dim in active_dims),
         )
 
         out_channels = embedder.get_out_channels
@@ -512,10 +461,10 @@ class EmbeddingFactor(nn.Module):
         sample_configs: Mapping[str, Any] = {},
     ) -> torch.Tensor:
         factor = self._get_embedding(emb, sample_configs)
-        if factor.ndim != 6:
+        if factor.ndim != 5:
             raise ValueError(
                 "Embedding factor must use the canonical field layout "
-                f"(b, v, t, s, d, c), got {tuple(factor.shape)}"
+                f"(b, v, t, s, c), got {tuple(factor.shape)}"
             )
         if factor.shape[-1] != self.rank_embedding:
             raise ValueError(
@@ -523,7 +472,7 @@ class EmbeddingFactor(nn.Module):
                 f"{self.rank_embedding}, got {factor.shape[-1]}"
             )
 
-        canonical_dims = ("b", "v", "t", "s", "d")
+        canonical_dims = ("b", "v", "t", "s")
         for dim_index in reversed(range(len(canonical_dims))):
             dim = canonical_dims[dim_index]
             if dim in self.factor_dims:
@@ -670,7 +619,7 @@ class EmbLayer(nn.Module):
         """
         Compute embedding for the given inputs.
 
-        :param emb: Embedding dictionary with tensors shaped like ``(b, v, t, n, d, f)``.
+        :param emb: Embedding dictionary with tensors shaped like ``(b, v, t, n, f)``.
         :param sample_configs: Sampling configuration dictionary.
         :return: Embedded tensor shaped like ``(b, v, t, n, d, c)``.
         """
@@ -690,9 +639,9 @@ class EmbLayer(nn.Module):
         """
         Compute embeddings and tokenize them if a field tokenizer is provided.
 
-        :param emb: Embedding dictionary with tensors shaped like ``(b, v, t, n, d, f)``.
+        :param emb: Embedding dictionary with tensors shaped like ``(b, v, t, n, f)``.
         :param sample_configs: Sampling configuration dictionary.
-        :return: Tokenized embedding tensor of shape ``(b, v, T, N, D, t, n, d, c)``.
+        :return: Tokenized embedding tensor of shape ``(b, v, T, N, t, n, d, c)``.
         """
         emb = self.get_emb(emb, sample_configs=sample_configs)
         emb_tokenized = self.field_tokenizer(emb, sample_configs=sample_configs)
@@ -728,10 +677,10 @@ class EmbLayer(nn.Module):
         """
         Apply a shift-only embedding update.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
-        :return: Updated tensor of shape ``(b, v, t, n, d, f)``.
+        :return: Updated tensor of shape ``(b, v, t, n, f)``.
         """
         
         emb_ = self.get_aligned_emb(x, emb, sample_configs)
@@ -744,10 +693,10 @@ class EmbLayer(nn.Module):
         """
         Apply a scale-only embedding update.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
-        :return: Updated tensor of shape ``(b, v, t, n, d, f)``.
+        :return: Updated tensor of shape ``(b, v, t, n, f)``.
         """
         
         emb_ = self.get_aligned_emb(x, emb, sample_configs)
@@ -760,7 +709,7 @@ class EmbLayer(nn.Module):
         """
         Concatenate embedding features with input tensor.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
         :return: Concatenated tensor with expanded feature dimension.
@@ -776,10 +725,10 @@ class EmbLayer(nn.Module):
         """
         Apply scale and shift embedding update.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
-        :return: Updated tensor of shape ``(b, v, t, n, d, f)``.
+        :return: Updated tensor of shape ``(b, v, t, n, f)``.
         """
         
         emb_ = self.get_aligned_emb(x, emb, sample_configs)
@@ -796,10 +745,10 @@ class EmbLayer(nn.Module):
         """
         Apply scale and shift embedding update.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
-        :return: Updated tensor of shape ``(b, v, t, n, d, f)``.
+        :return: Updated tensor of shape ``(b, v, t, n, f)``.
         """
         
         emb_ = self.get_aligned_emb(x, emb, sample_configs)
@@ -816,10 +765,10 @@ class EmbLayer(nn.Module):
         """
         Apply the configured embedding modulation.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param emb: Embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
-        :return: Updated tensor of shape ``(b, v, t, n, d, f)``.
+        :return: Updated tensor of shape ``(b, v, t, n, f)``.
         """
         return self.forward_fcn(x, emb=emb, sample_configs=sample_configs)
 
@@ -831,7 +780,6 @@ class IndependentEmbLayer(nn.Module):
         "v": "v",
         "t": "t",
         "n": "s",
-        "d": "d",
     }
 
     def __init__(
@@ -922,7 +870,6 @@ class IndependentEmbLayer(nn.Module):
             ),
             grid_layers=grid_layers,
             token_len_time=(tokenizer.token_size[0] if "t" in keep_dims else 1),
-            token_len_depth=(tokenizer.token_size[2] if "d" in keep_dims else 1),
         )
 
     def forward(
@@ -1080,12 +1027,12 @@ class LinEmbLayer(nn.Module):
         """
         Apply linear projection, normalization, and embedding conditioning.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration dictionary.
         :param x_stats: Optional statistics tensor for normalization.
         :param kwargs: Additional keyword arguments (unused).
-        :return: Updated tensor of shape ``(b, v, t, n, d, f)``.
+        :return: Updated tensor of shape ``(b, v, t, n, f)``.
         """
         
         x = self.layer(x, emb=emb, sample_configs=sample_configs)
@@ -1117,11 +1064,11 @@ class DiffDecoder(nn.Module):
         """
         Decode zoomed tensors to a target zoom if provided.
 
-        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, d, f)``.
+        :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, f)``.
         :param sample_configs: Sampling configuration dictionary.
         :param out_zoom: Optional output zoom level.
         :param kwargs: Additional keyword arguments (unused).
-        :return: Decoded zoom tensors shaped like ``(b, v, t, n, d, f)``.
+        :return: Decoded zoom tensors shaped like ``(b, v, t, n, f)``.
         """
 
         if out_zoom is None:
@@ -1181,60 +1128,48 @@ class ConservativeLayer(nn.Module):
 
     def forward(
         self,
-        x_zooms_groups: List[Dict[int, torch.Tensor]],
+        x_zooms: Dict[int, torch.Tensor],
         sample_configs: Dict[str, Any] = {},
-        **kwargs: Any
-    ) -> List[Dict[int, torch.Tensor]]:
-        """
-        Apply conservative updates across zoom levels.
+        **kwargs: Any,
+    ) -> Dict[int, torch.Tensor]:
+        x_zooms = dict(x_zooms)
+        for zoom in sorted(x_zooms.keys()):
 
-        :param x_zooms_groups: List of zoom-to-tensor mappings with tensors shaped like
-            ``(b, v, t, n, d, f)``.
-        :param sample_configs: Sampling configuration dictionary.
-        :param kwargs: Additional keyword arguments (unused).
-        :return: Updated zoom groups with tensors shaped like ``(b, v, t, n, d, f)``.
-        """
-        
-        for k, x_zooms in enumerate(x_zooms_groups):
-            for zoom in sorted(x_zooms.keys()):
-                
-                x = x_zooms[zoom]
-                zoom_level_cons = zoom - self.cons_dict[zoom]
+            x = x_zooms[zoom]
+            zoom_level_cons = zoom - self.cons_dict[zoom]
 
-                if zoom_level_cons > 0:
-                    original_x = x
-                    if self.ffo:
-                        x = x[..., :1]
+            if zoom_level_cons > 0:
+                original_x = x
+                if self.ffo:
+                    x = x[..., :1]
 
-                    x = x.view(*x.shape[:3], -1, 4**zoom_level_cons, *x.shape[-2:]) 
+                x = x.view(*x.shape[:3], -1, 4**zoom_level_cons, *x.shape[4:])
 
-                    mean = x.mean(dim=-3)
-                    x = (x-mean.unsqueeze(dim=-3)).view(*x.shape[:3], -1, *x.shape[-2:])
+                mean = x.mean(dim=4)
+                x = (x-mean.unsqueeze(dim=4)).reshape(*original_x.shape[:4], x.shape[-1])
 
-                    if self.ffo:
-                        x = torch.cat((x, original_x[..., 1:]), dim=-1)
+                if self.ffo:
+                    x = torch.cat((x, original_x[..., 1:]), dim=-1)
 
-                    mean_strength = self.mean_strengths[zoom]
-                    parent_patch = get_matching_time_patch(
-                        x_zooms[self.cons_dict[zoom]],
-                        self.cons_dict[zoom],
-                        zoom,
-                        sample_configs,
+                mean_strength = self.mean_strengths[zoom]
+                parent_patch = get_matching_time_patch(
+                    x_zooms[self.cons_dict[zoom]],
+                    self.cons_dict[zoom],
+                    zoom,
+                    sample_configs,
+                )
+                if self.ffo:
+                    first_channel = parent_patch[..., :1] + mean_strength * mean
+                    x_patch = torch.cat(
+                        (first_channel, parent_patch[..., 1:]), dim=-1
                     )
-                    if self.ffo:
-                        first_channel = parent_patch[..., :1] + mean_strength * mean
-                        x_patch = torch.cat(
-                            (first_channel, parent_patch[..., 1:]), dim=-1
-                        )
-                    else:
-                        x_patch = parent_patch + mean_strength * mean
+                else:
+                    x_patch = parent_patch + mean_strength * mean
 
-                    x_zooms[self.cons_dict[zoom]] = insert_matching_time_patch(x_zooms[self.cons_dict[zoom]], x_patch, self.cons_dict[zoom], zoom, sample_configs)
+                x_zooms[self.cons_dict[zoom]] = insert_matching_time_patch(x_zooms[self.cons_dict[zoom]], x_patch, self.cons_dict[zoom], zoom, sample_configs)
 
-                    x_zooms[zoom] = x
-            x_zooms_groups[k] = x_zooms
-        return x_zooms_groups
-
+                x_zooms[zoom] = x
+        return x_zooms
 
 
 def combine_zooms(
@@ -1246,7 +1181,7 @@ def combine_zooms(
     """
     Combine multiple zoom tensors into a single tokenized representation.
 
-    :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, d, f)``.
+    :param x_zooms: Mapping from zoom to tensors shaped like ``(b, v, t, n, f)``.
     :param out_zoom: Output zoom level for tokenization.
     :param zooms: Optional subset of zoom levels.
     :param sample_configs: Optional sampling configuration dictionary.
@@ -1260,39 +1195,21 @@ def combine_zooms(
         x = get_matching_time_patch(x, zoom, max(zooms), sample_configs)
 
         if zoom < out_zoom:
-            x = refine_zoom(x, zoom, out_zoom).unsqueeze(dim=-3)
+            x = refine_zoom(x, zoom, out_zoom).unsqueeze(dim=-2)
         elif out_zoom==-1:
-            x = x.view(*x.shape[:3],1, -1,*x.shape[-2:])
+            x = x.view(*x.shape[:3],1, -1,*x.shape[-1:])
         else:
-            x = x.view(*x.shape[:3],-1, 4**(zoom - out_zoom),*x.shape[-2:])
+            x = x.view(*x.shape[:3],-1, 4**(zoom - out_zoom),*x.shape[-1:])
         x_out.append(x)
-    return torch.concat(x_out, dim=-3)
+    return torch.concat(x_out, dim=-2)
 
 
 
 def refine_zoom(x: torch.Tensor, in_zoom: int, out_zoom: int) -> torch.Tensor:
-    """
-    Refine a zoom tensor to a higher resolution.
-
-    :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
-    :param in_zoom: Input zoom level.
-    :param out_zoom: Output zoom level.
-    :return: Refined tensor of shape ``(b, v, t, n', d, f)``.
-    """
-    x = x.view(*x.shape[:3],-1, 1, *x.shape[-2:])
-    x = x.expand(-1,-1,-1, -1,4**(out_zoom - in_zoom),-1,-1).reshape(*x.shape[:3],-1, *x.shape[-2:])
-    return x
-
+    """Repeat each cell at the finer HEALPix zoom."""
+    return x.repeat_interleave(4 ** (out_zoom - in_zoom), dim=3)
 
 
 def coarsen_zoom(x: torch.Tensor, in_zoom: int, out_zoom: int) -> torch.Tensor:
-    """
-    Coarsen a zoom tensor to a lower resolution.
-
-    :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
-    :param in_zoom: Input zoom level.
-    :param out_zoom: Output zoom level.
-    :return: Coarsened tensor of shape ``(b, v, t, n', d, f)``.
-    """
-    x = x.view(*x.shape[:3],-1, 4**(in_zoom - out_zoom), *x.shape[-2:]).mean(dim=-3)
-    return x
+    """Average child cells onto the coarser HEALPix zoom."""
+    return x.unflatten(3, (-1, 4 ** (in_zoom - out_zoom))).mean(dim=4)

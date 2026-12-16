@@ -11,48 +11,32 @@ from .two_channel_prediction import (
 )
 
 
-def _reduce_to_var_depth(values: torch.Tensor) -> torch.Tensor:
-    if values.ndim == 0:
-        return values
-
-    reduce_dims = tuple(dim for dim in range(values.ndim) if dim not in (1, values.ndim - 2))
-    if not reduce_dims:
-        return values
-
-    return values.mean(dim=reduce_dims)
+def _reduce_to_variables(values: torch.Tensor) -> torch.Tensor:
+    axes = tuple(range(2, values.ndim))
+    return values.mean(dim=axes) if axes else values
 
 
 def _expand_mask(mask: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     while mask.ndim < values.ndim:
-        mask = mask.unsqueeze(dim=-1)
+        mask = mask.unsqueeze(-1)
     return mask.expand_as(values)
 
 
-def _masked_reduce_to_var_depth(values: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
+def _masked_reduce_to_variables(
+    values: torch.Tensor, mask: Optional[torch.Tensor]
+) -> torch.Tensor:
     if mask is None:
-        return _reduce_to_var_depth(values)
+        return _reduce_to_variables(values)
 
-    mask_expanded = _expand_mask(mask, values)
-    reduce_dims = tuple(dim for dim in range(values.ndim) if dim not in (1, values.ndim - 2))
-
-    if mask_expanded.dtype == torch.bool:
-        weights = mask_expanded.to(dtype=values.dtype)
-    else:
-        weights = mask_expanded.to(dtype=values.dtype)
-
-    denom = weights.sum(dim=reduce_dims)
-    numer = (values * weights).sum(dim=reduce_dims)
-    out = torch.zeros_like(numer)
-    valid = denom > 0
-    out[valid] = numer[valid] / denom[valid]
-    return out
+    weights = _expand_mask(mask, values).to(values.dtype)
+    axes = tuple(range(2, values.ndim))
+    denominator = weights.sum(dim=axes)
+    numerator = (values * weights).sum(dim=axes)
+    return numerator / torch.where(denominator > 0, denominator, 1)
 
 
 def _constant_loss_map(loss: torch.Tensor | float, output: torch.Tensor) -> torch.Tensor:
-    scalar = loss if isinstance(loss, torch.Tensor) else torch.tensor(loss, device=output.device, dtype=output.dtype)
-    if isinstance(scalar, torch.Tensor) and scalar.ndim > 0:
-        scalar = scalar.mean()
-    return scalar.expand(output.shape[1], output.shape[-2])
+    return torch.as_tensor(loss, device=output.device, dtype=output.dtype).mean().expand(output.shape[:2])
 
 
 def _mask_for_loss(
@@ -65,12 +49,12 @@ def _mask_for_loss(
     return None
 
 
-def _rmse_to_var_depth(
+def _rmse_to_variables(
     errors: torch.Tensor,
     mask: Optional[torch.Tensor],
     epsilon: float,
 ) -> torch.Tensor:
-    mse = _masked_reduce_to_var_depth(errors.square(), mask)
+    mse = _masked_reduce_to_variables(errors.square(), mask)
     return torch.sqrt(mse + float(epsilon))
 
 
@@ -162,8 +146,6 @@ class MGMultiLoss(nn.Module):
         prefix: str = "",
         emb: Mapping[str, Any] = {},
         variable_weight_map: Optional[torch.Tensor] = None,
-        group_index: int = 0,
-        group_lambda: float = 1.0,
         normalizer: float = 1.0,
         elementwise_weights: Optional[Mapping[int, torch.Tensor]] = None,
     ):
@@ -171,6 +153,8 @@ class MGMultiLoss(nn.Module):
         total_loss: Optional[torch.Tensor] = None
 
         for zoom_level, out_zoom in output.items():
+            if zoom_level not in target:
+                continue
             tgt_zoom = target[zoom_level]
             mask_zoom = mask.get(zoom_level) if mask else None
             weights_zoom = elementwise_weights.get(zoom_level) if elementwise_weights else None
@@ -180,23 +164,18 @@ class MGMultiLoss(nn.Module):
                 continue
             loss_lambda_normalizer = self._loss_lambda_normalizer(loss_modules)
 
+            batch_size, n_variables = out_zoom.shape[:2]
             if variable_weight_map is None:
-                weight_map = out_zoom.new_ones((out_zoom.shape[1], out_zoom.shape[-2]))
+                weight_map = out_zoom.new_ones((batch_size, n_variables))
             else:
-                weight_map = variable_weight_map.to(device=out_zoom.device, dtype=out_zoom.dtype)
-                if weight_map.shape != (out_zoom.shape[1], out_zoom.shape[-2]):
-                    raise ValueError(
-                        f"variable_weight_map shape {tuple(weight_map.shape)} does not match "
-                        f"(variables, depth)=({out_zoom.shape[1]}, {out_zoom.shape[-2]})."
-                    )
+                weight_map = variable_weight_map.to(out_zoom)
+                if weight_map.shape not in {(n_variables,), (batch_size, n_variables)}:
+                    raise ValueError(f"Variable weights must match the field's variable channels at zoom {zoom_level}")
 
-            var_ids_raw = emb.get("VariableEmbedder", torch.arange(out_zoom.shape[1], device=out_zoom.device))
-            if isinstance(var_ids_raw, torch.Tensor) and var_ids_raw.ndim > 1:
-                var_ids = var_ids_raw[0]
-            elif isinstance(var_ids_raw, torch.Tensor):
-                var_ids = var_ids_raw
-            else:
-                var_ids = torch.arange(out_zoom.shape[1], device=out_zoom.device)
+            var_ids = emb.get("variables_sampled")
+            if var_ids is None:
+                var_ids = torch.arange(n_variables, device=out_zoom.device)
+            var_ids = var_ids.to(device=out_zoom.device).expand(batch_size, n_variables)
 
             for loss_fcn in loss_modules:
                 loss_mask = _mask_for_loss(loss_fcn, mask_zoom, self.masked_loss)
@@ -225,22 +204,21 @@ class MGMultiLoss(nn.Module):
                     loss_map
                     * weight_map
                     * (float(loss_fcn.lambda_val) / float(loss_lambda_normalizer))
-                    * float(group_lambda)
                     / float(normalizer)
                 )
-                weighted_loss = weighted_map.sum()
+                weighted_loss = weighted_map.sum() / batch_size
                 total_loss = weighted_loss if total_loss is None else total_loss + weighted_loss
 
                 aggregate_name = f"{prefix}level{zoom_level}_{loss_fcn._get_name()}"
                 loss_dict[aggregate_name] = loss_dict.get(aggregate_name, 0.0) + float(weighted_loss.item())
 
-                for var_pos, var_id in enumerate(var_ids.tolist()):
-                    granular_name = (
-                        f"{prefix}group{group_index}_level{zoom_level}_var{int(var_id)}_{loss_fcn._get_name()}"
-                    )
-                    loss_dict[granular_name] = loss_dict.get(granular_name, 0.0) + float(
-                        weighted_map[var_pos].sum().item()
-                    )
+                ids, inverse = var_ids.reshape(-1).unique(return_inverse=True)
+                per_variable = weighted_map.detach().new_zeros(ids.numel()).scatter_add_(
+                    0, inverse, weighted_map.detach().reshape(-1) / batch_size
+                )
+                for var_id, value in zip(ids.tolist(), per_variable.tolist()):
+                    name = f"{prefix}level{zoom_level}_var{var_id}_{loss_fcn._get_name()}"
+                    loss_dict[name] = loss_dict.get(name, 0.0) + value
 
         if total_loss is None:
             first_tensor = next(iter(output.values()), None)
@@ -261,7 +239,7 @@ class L1_loss(nn.Module):
         **kwargs: Any,
     ) -> torch.Tensor:
         loss = F.smooth_l1_loss(output, target.view(output.shape), reduction="none")
-        return _masked_reduce_to_var_depth(loss, mask)
+        return _masked_reduce_to_variables(loss, mask)
 
     def forward(self, output: torch.Tensor, target: torch.Tensor, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -281,11 +259,11 @@ class MSE_loss(nn.Module):
     ) -> torch.Tensor:
         error = output - target.view(output.shape)
         if elementwise_weights is None:
-            return _masked_reduce_to_var_depth(error ** 2, mask)
+            return _masked_reduce_to_variables(error ** 2, mask)
 
         dtype = torch.promote_types(error.dtype, elementwise_weights.dtype)
         weighted_squared_error = error.to(dtype=dtype).square() * elementwise_weights
-        return _masked_reduce_to_var_depth(weighted_squared_error, mask)
+        return _masked_reduce_to_variables(weighted_squared_error, mask)
 
     def forward(self, output: torch.Tensor, target: torch.Tensor, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -312,7 +290,7 @@ class MeanRMSE_loss(nn.Module):
         del kwargs
         mean, _ = split_mean_and_log_variance(output)
         mean = mean.unsqueeze(-1)
-        return _rmse_to_var_depth(
+        return _rmse_to_variables(
             mean - target.view_as(mean),
             mask,
             self.epsilon,
@@ -348,7 +326,7 @@ class ErrorEstimateRMSE_loss(nn.Module):
         del kwargs
         mean, error_scale = split_mean_and_error_scale(output)
         absolute_error = (mean - target.view_as(mean)).abs().detach()
-        return _rmse_to_var_depth(
+        return _rmse_to_variables(
             error_scale - absolute_error,
             mask,
             self.epsilon,
@@ -399,7 +377,7 @@ class GaussianNLL_loss(nn.Module):
             eps=self.epsilon,
             reduction="none",
         )
-        return _masked_reduce_to_var_depth(
+        return _masked_reduce_to_variables(
             loss.unsqueeze(self.channel_dim),
             mask,
         )
@@ -431,7 +409,7 @@ class NHInt_loss(nn.Module):
         output_nh, _ = self.grid_layer.get_nh(output, **sample_configs)
         target_nh, _ = self.grid_layer.get_nh(target, **sample_configs)
         loss = (output_nh.abs().sum(dim=-2) - target_nh.abs().sum(dim=-2)).abs()
-        return _reduce_to_var_depth(loss)
+        return _reduce_to_variables(loss)
 
     def forward(self, output: torch.Tensor, target: Optional[torch.Tensor] = None, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -457,7 +435,7 @@ class NHVar_loss(nn.Module):
         target_nh, _ = self.grid_layer.get_nh(target, **sample_configs)
         out_logstd = 0.5 * torch.log(output_nh.var(dim=-2) + self.eps)
         tgt_logstd = 0.5 * torch.log(target_nh.var(dim=-2) + self.eps)
-        return _reduce_to_var_depth((out_logstd - tgt_logstd).abs())
+        return _reduce_to_variables((out_logstd - tgt_logstd).abs())
 
     def forward(self, output: torch.Tensor, target: Optional[torch.Tensor] = None, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -476,7 +454,7 @@ class GNLL_loss(nn.Module):
     ) -> torch.Tensor:
         output_mean, output_var = output.chunk(2, dim=-1)
         loss = F.gaussian_nll_loss(output_mean, target.view(*output_mean.shape), output_var, reduction="none")
-        return _masked_reduce_to_var_depth(loss, mask)
+        return _masked_reduce_to_variables(loss, mask)
 
     def forward(self, output: torch.Tensor, target: torch.Tensor, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -557,7 +535,7 @@ class Grad_loss(nn.Module):
         nh_diff_target = torch.log_softmax(nh_diff_target, dim=-1)
 
         kl = self.loss_fcn(nh_diff_output, nh_diff_target)
-        return _reduce_to_var_depth(kl)
+        return _reduce_to_variables(kl)
 
     def forward(self, output: torch.Tensor, target: torch.Tensor, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -580,7 +558,7 @@ class NHTV_loss(nn.Module):
     ) -> torch.Tensor:
         output_nh, _ = self.grid_layer.get_nh(output, **sample_configs)
         loss = (output_nh[..., [0], :] - output_nh[..., 1:, :]) ** 2
-        return _reduce_to_var_depth(loss).sqrt()
+        return _reduce_to_variables(loss).sqrt()
 
     def forward(self, output: torch.Tensor, target: Optional[torch.Tensor] = None, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()
@@ -610,7 +588,7 @@ class NHTV_decay_loss(nn.Module):
             target_nh[..., [0], :].abs() + 1e-6
         )
         loss = torch.exp(-target_diff / self.tau) * nh_diff
-        return _reduce_to_var_depth(loss).sqrt()
+        return _reduce_to_variables(loss).sqrt()
 
     def forward(self, output: torch.Tensor, target: Optional[torch.Tensor] = None, **kwargs: Any):
         return self.loss_map(output, target, **kwargs).mean()

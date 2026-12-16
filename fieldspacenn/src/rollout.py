@@ -38,14 +38,6 @@ def _get_zoom_tensor(zoom_dict: Mapping[Any, torch.Tensor], zoom: int) -> torch.
     raise KeyError(f"Zoom {zoom} not found. Available keys: {list(zoom_dict.keys())}")
 
 
-def _grouped_variables(data_dict: Mapping[str, Any]) -> List[List[str]]:
-    return [
-        list(variables)
-        for group_name, variables in data_dict["variables"].items()
-        if group_name not in {"embedding", "embedding_1D"}
-    ]
-
-
 def _flatten_batch_indices(batch_indices: Any) -> List[int]:
     if batch_indices is None:
         return []
@@ -135,8 +127,11 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         self.include_initial_input_state = bool(include_initial_input_state)
         self.clamp_precipitation = clamp_precipitation
 
-        self.grouped_variables = _grouped_variables(dataset.data_dict)
-        self.variables = [var for group in self.grouped_variables for var in group]
+        self.variables = list(dataset.variables)
+        self.variable_channels = {
+            variable: [index for index, name in enumerate(dataset.channel_variables) if name == variable]
+            for variable in self.variables
+        }
         self.npix = int(hp.nside2npix(2 ** self.zoom))
         self.combined_zoom = (
             max(int(zoom) for zoom in dataset.sampling_zooms_target)
@@ -283,33 +278,19 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         if zoom in self._level_values:
             self._write_coordinate_to_group(group_root, "level", self._level_values[zoom], ("level",))
 
-    def _ensure_group_arrays(
-        self,
-        group_root: Any,
-        arrays: Dict[str, Any],
-        prediction_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        zoom: int,
-    ) -> None:
-        npix = int(hp.nside2npix(2 ** zoom))
+    def _variable_fields(self, prediction, zoom):
+        tensor = _get_zoom_tensor(prediction, zoom)
+        if tensor.shape[1] != len(self.dataset.channel_variables):
+            raise ValueError(f"Prediction channels at zoom {zoom} do not match the dataset")
+        for variable, indices in self.variable_channels.items():
+            yield variable, tensor[:, indices].movedim(1, -2)
 
-        for group_pred, variables in zip(prediction_groups, self.grouped_variables):
-            if not group_pred:
-                continue
-            group_tensor = _get_zoom_tensor(group_pred, zoom)
-            if int(group_tensor.shape[1]) != len(variables):
-                raise ValueError(
-                    "Prediction variable dimension does not match configured variable groups. "
-                    f"shape={tuple(group_tensor.shape)}, variables={variables}"
-                )
-            for local_var_idx, variable in enumerate(variables):
-                if variable in arrays:
-                    continue
+    def _ensure_group_arrays(self, group_root, arrays, prediction, zoom):
+        npix = int(hp.nside2npix(2 ** zoom))
+        for variable, field in self._variable_fields(prediction, zoom):
+            if variable not in arrays:
                 arrays[variable] = self._create_variable_array_for_group(
-                    group_root=group_root,
-                    variable=variable,
-                    sample_tensor=group_tensor[:, local_var_idx],
-                    npix=npix,
-                    n_lead=self.n_lead_times,
+                    group_root, variable, field, npix, n_lead=self.n_lead_times,
                 )
 
     def _init_store(self, prediction: Mapping[str, Any]) -> None:
@@ -349,7 +330,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         self._ensure_group_arrays(
             group_root=self._root,
             arrays=self._arrays,
-            prediction_groups=prediction.get("output_combined") or prediction["output_members"][0],
+            prediction=prediction.get("output_combined") or prediction["output_members"][0],
             zoom=self.combined_zoom,
         )
 
@@ -512,8 +493,7 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
         self._init_store(prediction)
         time_indices = self._batch_time_indices(batch_indices)
         members = prediction["output_members"] if "output_members" in prediction else [prediction["output_combined"]]
-        combined_first_group = next(group for group in members[0] if group)
-        combined_batch_size = int(_get_zoom_tensor(combined_first_group, self.combined_zoom).shape[0])
+        combined_batch_size = int(_get_zoom_tensor(members[0], self.combined_zoom).shape[0])
         if time_indices.size != combined_batch_size:
             raise ValueError(
                 f"Time index count {time_indices.size} does not match combined output batch size {combined_batch_size}."
@@ -522,13 +502,13 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
             self._ensure_group_arrays(
                 group_root=self._root,
                 arrays=self._arrays,
-                prediction_groups=prediction["initial_input_combined"],
+                prediction=prediction["initial_input_combined"],
                 zoom=self.combined_zoom,
             )
         self._ensure_group_arrays(
             group_root=self._root,
             arrays=self._arrays,
-            prediction_groups=members[0],
+            prediction=members[0],
             zoom=self.combined_zoom,
         )
         combined_cells = self._batch_patch_cells_for_zoom(
@@ -541,34 +521,17 @@ class HealPixZarrPredictionWriter(BasePredictionWriter):
                 raise ValueError(
                     "Prediction output is missing `initial_input_combined` required for lead_time=0."
                 )
-            for group_pred, variables in zip(prediction["initial_input_combined"], self.grouped_variables):
-                if not group_pred:
-                    continue
-                group_tensor = _get_zoom_tensor(group_pred, self.combined_zoom)
-                for local_var_idx, variable in enumerate(variables):
-                    self._write_variable(
-                        self._arrays,
-                        variable,
-                        group_tensor[:, local_var_idx],
-                        time_indices,
-                        combined_cells,
-                        is_forecast=False,
-                    )
-        for member, groups in enumerate(members):
-            for group_pred, variables in zip(groups, self.grouped_variables):
-                if not group_pred:
-                    continue
-                group_tensor = _get_zoom_tensor(group_pred, self.combined_zoom)
-                for local_var_idx, variable in enumerate(variables):
-                    self._write_variable(
-                        self._arrays,
-                        variable,
-                        group_tensor[:, local_var_idx],
-                        time_indices,
-                        combined_cells,
-                        lead_offset=1 if self.include_initial_input_state else 0,
-                        member=member,
-                    )
+            for variable, field in self._variable_fields(prediction["initial_input_combined"], self.combined_zoom):
+                self._write_variable(
+                    self._arrays, variable, field, time_indices, combined_cells, is_forecast=False,
+                )
+        for member, fields in enumerate(members):
+            for variable, field in self._variable_fields(fields, self.combined_zoom):
+                self._write_variable(
+                    self._arrays, variable, field, time_indices, combined_cells,
+                    lead_offset=int(self.include_initial_input_state), member=member,
+                )
+
 
 
 def build_prediction_trainer(

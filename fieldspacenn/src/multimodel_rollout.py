@@ -12,7 +12,7 @@ from hydra.utils import instantiate
 from lightning.pytorch import LightningModule
 from omegaconf import DictConfig, OmegaConf
 
-from .data.datasets_base import BaseDataset, _build_sample_configs_emb, _normalize_variables_config
+from .data.datasets_base import BaseDataset, _build_sample_configs_emb
 from .models.mg_diffusion.pl_mg_diffusion_model import LightningMGDiffusionModel
 from .models.mg_flowmatching.pl_mg_flowmatching_model import LightningMGFlowMatchingModel
 from .models.mg_flowmatching.pl_mg_residual_flowmatching_model import (
@@ -20,13 +20,13 @@ from .models.mg_flowmatching.pl_mg_residual_flowmatching_model import (
 )
 from .models.mg_transformer.pl_mg_autoregressive_model import (
     ROLLOUT_TIME_ALIGNED_EMBED_KEYS,
-    align_embedding_groups_to_rollout_step,
+    align_embeddings_to_rollout_step,
     get_rollout_embedding_time_slice,
 )
 from .models.mg_transformer.pl_mg_diffusion_model import Lightning_MG_diffusion_transformer
 from .models.mg_transformer.pl_mg_model import LightningMGModel
 from .modules.grids.grid_utils import decode_zooms
-from .rollout import PRECIPITATION_VARIABLE, _grouped_variables
+from .rollout import PRECIPITATION_VARIABLE
 from .utils.helpers import load_from_state_dict, merge_sampling_dicts
 from .utils.two_channel_prediction import split_mean_and_log_variance
 
@@ -109,7 +109,7 @@ def _read_stage(name: str, options: DictConfig, directory: Path) -> Stage:
     model_sampling = _zoom_map(loader.get("sampling_zooms_collate") or sampling)
     targets = _zoom_map(loader.get("sampling_zooms_target") or sampling)
     if loader.get("output_max_zoom_only") or loader.get("variables_as_features"):
-        raise ValueError(f"{name} requires grouped fields at the configured zooms.")
+        raise ValueError(f"{name} requires variable channels at the configured zooms.")
     if set(model_sampling) != set(sampling) or any(
         _window(model_sampling[zoom]) != _window(window)
         or model_sampling[zoom]["zoom_patch_sample"] != window["zoom_patch_sample"]
@@ -346,127 +346,95 @@ def _load_model(stage: Stage) -> LightningMGModel:
 
 
 def _time_embeddings(embeddings, source_configs, stage, center):
-    # The shared aligner slices ordinary time embeddings. Forcing values have
-    # one extra mapping level for the variable names.
-    normal_embeddings = []
-    for group in embeddings:
-        aligned_group = {}
-        for key, value in (group or {}).items():
-            if key in ROLLOUT_TIME_ALIGNED_EMBED_KEYS:
-                value = {zoom: tensor for zoom, tensor in value.items() if zoom in stage.sampling}
-            if key != "ForcingEmbedder":
-                aligned_group[key] = value
-        normal_embeddings.append(aligned_group)
-    aligned = align_embedding_groups_to_rollout_step(
+    normal_embeddings = {
+        key: {zoom: tensor for zoom, tensor in value.items() if zoom in stage.sampling}
+        if key in ROLLOUT_TIME_ALIGNED_EMBED_KEYS else value
+        for key, value in embeddings.items() if key != "ForcingEmbedder"
+    }
+    aligned = align_embeddings_to_rollout_step(
         normal_embeddings, source_configs, stage.embedding_sampling, center
     )
-    for original, group in zip(embeddings, aligned):
-        if original and "ForcingEmbedder" in original:
-            aligned_forcings = {}
-            for zoom, forcings in original["ForcingEmbedder"].items():
-                if zoom in stage.embedding_sampling:
-                    aligned_forcings[zoom] = {
-                        name: tensor[:, get_rollout_embedding_time_slice(
-                            zoom, source_configs, stage.embedding_sampling, center, tensor.shape[1]
-                        )]
-                        for name, tensor in forcings.items()
-                    }
-            group["ForcingEmbedder"] = aligned_forcings
+    if "ForcingEmbedder" in embeddings:
+        aligned["ForcingEmbedder"] = {
+            zoom: {
+                name: tensor[:, get_rollout_embedding_time_slice(
+                    zoom, source_configs, stage.embedding_sampling, center, tensor.shape[1]
+                )]
+                for name, tensor in forcings.items()
+            }
+            for zoom, forcings in embeddings["ForcingEmbedder"].items()
+            if zoom in stage.embedding_sampling
+        }
     return aligned
 
 
 def _build_inputs(invocation, observations, observation_masks, state, source_sampling):
     stage = invocation.stage
-    groups, masks = [], []
-    for group_index, observed_group in enumerate(observations):
-        group, mask = {}, {}
-        for zoom, config in stage.sampling.items():
-            if zoom not in observed_group:
+    fields, masks = {}, {}
+    for zoom, config in stage.sampling.items():
+        observed = observations[zoom]
+        placeholder = torch.zeros_like(observed[:, :, 0])
+        frames, frame_masks = [], []
+        for offset in _window(config):
+            lead = invocation.center + offset
+            if offset in stage.masked_times[zoom]:
+                frames.append(placeholder)
+                frame_masks.append(torch.ones_like(placeholder, dtype=torch.bool))
                 continue
-            observed = observed_group[zoom]
-            placeholder = torch.zeros_like(observed[:, :, 0])
-            frames, frame_masks = [], []
-            for offset in _window(config):
-                lead = invocation.center + offset
-                if offset in stage.masked_times[zoom]:
-                    frames.append(placeholder)
-                    frame_masks.append(torch.ones_like(placeholder, dtype=torch.bool))
-                    continue
-                origin = invocation.inputs[zoom, lead]
-                if origin == "source":
-                    index = lead + source_sampling[zoom]["n_past_ts"]
-                    frame = observed[:, :, index]
-                    frame_mask = observation_masks[group_index][zoom][:, :, index].expand_as(frame)
-                else:
-                    frame = state[origin][zoom, lead][group_index]
-                    if frame is None:
-                        raise ValueError(f"{origin} is missing group {group_index}, zoom {zoom}, lead {lead}.")
-                    frame_mask = torch.zeros_like(frame, dtype=torch.bool)
-                frames.append(frame)
-                frame_masks.append(frame_mask)
-                if stage.mask_mode == "repeat":
-                    placeholder = frame
-            group[zoom] = torch.stack(frames, dim=2)
-            mask[zoom] = torch.stack(frame_masks, dim=2)
-        groups.append(group)
-        masks.append(mask)
-    return groups, masks
+            origin = invocation.inputs[zoom, lead]
+            if origin == "source":
+                index = lead + source_sampling[zoom]["n_past_ts"]
+                frame = observed[:, :, index]
+                frame_mask = observation_masks[zoom][:, :, index].expand_as(frame)
+            else:
+                frame = state[origin][zoom, lead]
+                frame_mask = torch.zeros_like(frame, dtype=torch.bool)
+            frames.append(frame)
+            frame_masks.append(frame_mask)
+            if stage.mask_mode == "repeat":
+                placeholder = frame
+        fields[zoom] = torch.stack(frames, dim=2)
+        masks[zoom] = torch.stack(frame_masks, dim=2)
+    return fields, masks
 
 
 def _select_output(stage, prediction, observations, center, source_aligned):
     selected = {}
     for zoom, offsets in stage.output_times.items():
-        for offset in offsets:
-            selected[zoom, center + offset] = []
         input_window = _window(stage.sampling[zoom])
         target_window = stage.target_times.get(zoom, range(0))
         windows = (input_window, target_window) if source_aligned else (target_window, input_window)
-        for group_index, (group, observed) in enumerate(zip(prediction, observations, strict=True)):
-            if zoom not in observed:
-                for offset in offsets:
-                    selected[zoom, center + offset].append(None)
-                continue
-            if not group or zoom not in group:
-                raise ValueError(f"{stage.name} did not return group {group_index} at zoom {zoom}.")
-            tensor = group[zoom]
-            if stage.mean_log_variance:
-                mean, _ = split_mean_and_log_variance(tensor)
-                tensor = mean.unsqueeze(-1)
-            observed_shape = observed[zoom].shape
-            if (
-                tensor.ndim != 6
-                or tensor.shape[:2] != observed_shape[:2]
-                or tensor.shape[3:] != observed_shape[3:]
-            ):
-                raise ValueError(
-                    f"{stage.name} group {group_index}, zoom {zoom} returned shape {tuple(tensor.shape)}, "
-                    f"incompatible with source shape {tuple(observed_shape)}."
-                )
-            window = next(
-                (window for window in windows if len(window) == tensor.shape[2] and set(offsets) <= set(window)),
-                None,
-            )
-            if window is None:
-                raise ValueError(
-                    f"{stage.name} group {group_index}, zoom {zoom} returned {tensor.shape[2]} time slots. "
-                    f"Cannot locate output offsets {offsets} in its source or target window."
-                )
-            for offset in offsets:
-                selected[zoom, center + offset].append(tensor[:, :, offset - window.start].clone())
+        if zoom not in prediction:
+            raise ValueError(f"{stage.name} did not return zoom {zoom}")
+        tensor = prediction[zoom]
+        if stage.mean_log_variance:
+            mean, _ = split_mean_and_log_variance(tensor)
+            tensor = mean.unsqueeze(-1)
+        observed_shape = observations[zoom].shape
+        if tensor.ndim != 5 or tensor.shape[:2] != observed_shape[:2] or tensor.shape[3:] != observed_shape[3:]:
+            raise ValueError(f"{stage.name} returned shape {tuple(tensor.shape)} at zoom {zoom} for source {tuple(observed_shape)}")
+        window = next(
+            (window for window in windows if len(window) == tensor.shape[2] and set(offsets) <= set(window)),
+            None,
+        )
+        if window is None:
+            raise ValueError(f"{stage.name} returned {tensor.shape[2]} time slots at zoom {zoom} for offsets {offsets}")
+        for offset in offsets:
+            selected[zoom, center + offset] = tensor[:, :, offset - window.start].clone()
     return selected
 
 
 def _clamp_preserving_mean(field, floor, children_per_cell):
     """Project each coarse cell's values above the floor while preserving its feasible sum."""
-    excess = (field - floor).unflatten(-3, (-1, children_per_cell))
-    total = excess.sum(dim=-3, keepdim=True).clamp_min(0)
-    ranked = excess.sort(dim=-3, descending=True).values
+    excess = (field - floor).unflatten(-2, (-1, children_per_cell))
+    total = excess.sum(dim=-2, keepdim=True).clamp_min(0)
+    ranked = excess.sort(dim=-2, descending=True).values
     counts = torch.arange(1, children_per_cell + 1, device=field.device, dtype=field.dtype)
     # The largest prefix offset is the shift that gives the required sum after clamping.
-    offsets = (ranked.cumsum(dim=-3) - total) / counts.view(-1, 1, 1)
-    shift = offsets.amax(dim=-3, keepdim=True)
-    projected = (excess - shift).clamp_min_(0).flatten(-4, -3) + floor
-    needs_clamp = (excess < 0).any(dim=-3, keepdim=True).expand_as(excess).flatten(-4, -3)
+    offsets = (ranked.cumsum(dim=-2) - total) / counts.view(-1, 1)
+    shift = offsets.amax(dim=-2, keepdim=True)
+    projected = (excess - shift).clamp_min_(0).flatten(-3, -2) + floor
+    needs_clamp = (excess < 0).any(dim=-2, keepdim=True).expand_as(excess).flatten(-3, -2)
     return torch.where(needs_clamp, projected, field)
 
 
@@ -483,16 +451,14 @@ class MultiModelForecast(LightningModule):
         if plan.clamp_precipitation_after_call:
             if dataset is None:
                 raise ValueError("Precipitation clamping after model calls requires the rollout dataset.")
-            for group_index, variables in enumerate(_grouped_variables(dataset.data_dict)):
-                if PRECIPITATION_VARIABLE in variables:
-                    channel_index = variables.index(PRECIPITATION_VARIABLE)
-                    self.precipitation_channel = group_index, slice(channel_index, channel_index + 1)
-                    if dataset.normalize_data:
-                        self.precipitation_normalizers = {
-                            zoom: normalizers[PRECIPITATION_VARIABLE]
-                            for zoom, normalizers in dataset.var_normalizers.items()
-                        }
-                    break
+            if PRECIPITATION_VARIABLE in dataset.channel_variables:
+                index = dataset.channel_variables.index(PRECIPITATION_VARIABLE)
+                self.precipitation_channel = slice(index, index + 1)
+                if dataset.normalize_data:
+                    self.precipitation_normalizers = {
+                        zoom: normalizers[PRECIPITATION_VARIABLE]
+                        for zoom, normalizers in dataset.var_normalizers.items()
+                    }
 
     def predict_step(self, batch, batch_idx):
         observations, _, observation_masks, embeddings, patches = batch
@@ -523,9 +489,8 @@ class MultiModelForecast(LightningModule):
         for state in states:
             # Shared forecasts keep the same tensor objects across members.
             history = tuple(
-                id(frame)
+                id(state[origin][slot])
                 for slot, origin in invocation.inputs.items() if origin != "source"
-                for frame in state[origin][slot]
             )
             members_by_history.setdefault(history, []).append(state)
 
@@ -537,12 +502,12 @@ class MultiModelForecast(LightningModule):
                 sample = model.prepare_residual_prediction(inputs, masks, stage_embeddings, sample_configs)
             elif isinstance(model, PROBABILISTIC_MODELS):
                 sample = partial(
-                    model._predict_step, inputs, [], patches, masks, stage_embeddings,
+                    model._predict_step, inputs, {}, patches, masks, stage_embeddings,
                     sample_configs=stage.model_sampling,
                 )
             else:
                 prediction = model(
-                    x_zooms_groups=inputs, mask_zooms_groups=masks, emb_groups=stage_embeddings,
+                    x_zooms=inputs, mask_zooms=masks, emb=stage_embeddings,
                     sample_configs=sample_configs,
                 )
                 selected = _select_output(stage, prediction, observations, invocation.center, False)
@@ -560,17 +525,17 @@ class MultiModelForecast(LightningModule):
         if self.precipitation_channel is None:
             return
 
-        group_index, variable = self.precipitation_channel
-        precipitation_slots = [slot for slot, groups in selected.items() if groups[group_index] is not None]
+        variable = self.precipitation_channel
+        precipitation_slots = list(selected)
         if not self.plan.apply_diff:
             for zoom, lead in precipitation_slots:
                 groups = selected[zoom, lead]
-                field = groups[group_index][:, variable].unsqueeze(2)
+                field = groups[:, variable].unsqueeze(2)
                 floor = self._precipitation_floor(field, zoom)
                 state[stage_name][zoom, lead] = self._replace_precipitation(groups, field.clamp_min(floor))
             return
 
-        observed = observations[group_index]
+        observed = observations
         for lead in sorted({lead for _, lead in precipitation_slots}):
             forecasts, contributions = {}, {}
             for zoom in observed:
@@ -583,7 +548,7 @@ class MultiModelForecast(LightningModule):
                     contributions[zoom] = observed[zoom][:, variable, index:index + 1]
                 elif origin is not None and slot in state[origin]:
                     forecasts[zoom] = origin
-                    frame = state[origin][slot][group_index]
+                    frame = state[origin][slot]
                     contributions[zoom] = frame[:, variable].unsqueeze(2)
 
             finest = max(forecasts)
@@ -617,28 +582,19 @@ class MultiModelForecast(LightningModule):
         normalizer = self.precipitation_normalizers.get(zoom)
         return zero if normalizer is None else normalizer.normalize(zero)
 
-    def _replace_precipitation(self, groups, precipitation):
-        group_index, variable = self.precipitation_channel
-        groups = list(groups)
-        groups[group_index] = groups[group_index].clone()
-        groups[group_index][:, variable] = precipitation.squeeze(2)
-        return groups
+    def _replace_precipitation(self, field, precipitation):
+        field = field.clone()
+        field[:, self.precipitation_channel] = precipitation.squeeze(2)
+        return field
 
     def _combine_outputs(self, state, observations, frame_configs):
         components = self.plan.output_components
         zoom = max(components)
-        result = []
-        for group_index in range(len(observations)):
-            fields = {}
-            for level, name in components.items():
-                frames = [state[name][level, lead][group_index] for lead in self.plan.lead_times]
-                if frames[0] is not None:
-                    fields[level] = torch.stack(frames, dim=2)
-            if self.plan.apply_diff and fields:
-                result.append(decode_zooms(fields, frame_configs, zoom))
-            else:
-                result.append({zoom: fields[zoom]} if zoom in fields else {})
-        return result
+        fields = {
+            level: torch.stack([state[name][level, lead] for lead in self.plan.lead_times], dim=2)
+            for level, name in components.items()
+        }
+        return decode_zooms(fields, frame_configs, zoom) if self.plan.apply_diff else {zoom: fields[zoom]}
 
 
 def _load_dataset(config, directory, plan):
@@ -655,18 +611,16 @@ def _load_dataset(config, directory, plan):
     data["source"] = {zoom: source[zoom] for zoom in plan.source_sampling}
     data["target"] = data["source"]
 
-    variable_groups, variable_ids = _normalize_variables_config(data["variables"])
+    variables = data["variables"]["fields"]
     for stage in plan.stages:
         training_data = stage.config.get("data_split", {}).get("train", {})
-        if "variables" in training_data:
-            groups, ids = _normalize_variables_config(training_data["variables"])
-            if list(groups.items()) != list(variable_groups.items()) or ids != variable_ids:
-                raise ValueError(f"{stage.name} uses different variable groups or IDs from the rollout dataset.")
+        if "variables" in training_data and list(training_data["variables"]["fields"]) != list(variables):
+            raise ValueError(f"{stage.name} uses a different variable order from the rollout dataset")
 
     loader_options = OmegaConf.merge(data_config.dataloader.dataset, config.get("dataset_overrides", {}))
     loader_options = OmegaConf.to_container(loader_options, resolve=True)
     if loader_options.get("variables_as_features"):
-        raise ValueError("The rollout dataset must use grouped fields.")
+        raise ValueError("The rollout dataset must retain the variable axis.")
     for stage in plan.stages:
         normalized = stage.config.dataloader.dataset.get("normalize_data", True)
         if normalized != loader_options.get("normalize_data", True):
@@ -689,20 +643,13 @@ def _load_dataset(config, directory, plan):
         raise ValueError("The source split has no forecast origins with the required time windows.")
     if plan.apply_diff:
         output_zoom = max(plan.output_components)
-        for group, zooms in dataset.group_zooms.items():
-            if group in {"embedding", "embedding_1D"}:
-                continue
-            for stage in plan.stages:
-                stage_zooms = set(stage.sampling) & zooms
-                missing_parents = (
-                    stage_zooms and any(zoom < max(stage_zooms) for zoom in zooms - stage_zooms)
-                )
-                if missing_parents:
-                    raise ValueError(f"{stage.name} omits a coarser input needed for the {group!r} zoom components.")
-            if set(plan.output_components) & zooms and any(
-                zoom <= output_zoom for zoom in zooms - plan.output_components.keys()
-            ):
-                raise ValueError(f"output.components omits a zoom needed to reconstruct the {group!r} fields.")
+        zooms = set(dataset.zooms)
+        for stage in plan.stages:
+            stage_zooms = set(stage.sampling) & zooms
+            if stage_zooms and any(zoom < max(stage_zooms) for zoom in zooms - stage_zooms):
+                raise ValueError(f"{stage.name} omits a coarser input needed by the zoom components")
+        if any(zoom <= output_zoom for zoom in zooms - plan.output_components.keys()):
+            raise ValueError("output.components omits a zoom needed to reconstruct the field")
 
     datamodule_options = OmegaConf.merge(
         data_config.dataloader.datamodule,

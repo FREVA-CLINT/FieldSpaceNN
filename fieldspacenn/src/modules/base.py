@@ -75,7 +75,7 @@ class LayerNorm(nn.Module):
         """
         Apply learnable affine parameters, optionally per variable.
 
-        :param x_hat: Normalized tensor of shape ``(b, v, t, n, d, f)``.
+        :param x_hat: Normalized tensor of shape ``(b, v, t, n, f)``.
         :param emb: Optional embedding dict containing variable indices.
         :return: Affine-transformed tensor of the same shape.
         """
@@ -90,7 +90,7 @@ class LayerNorm(nn.Module):
         """
         Normalize across the last ``normalized_shape`` dimensions.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)`` or compatible.
+        :param x: Input tensor of shape ``(b, v, t, n, f)`` or compatible.
         :param emb: Optional embedding dict for variable-wise affine params.
         :param x_stats: Optional tensor to compute mean/var from.
         :return: Normalized tensor of the same shape as x.
@@ -327,7 +327,7 @@ class MLP_fac(nn.Module):
         """
         Apply MLP transformation with optional embeddings.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)`` or flattened.
+        :param x: Input tensor of shape ``(b, v, t, n, f)`` or flattened.
         :param emb: Optional embedding dictionary.
         :param kwargs: Additional keyword arguments forwarded to layers.
         :return: Output tensor with updated feature dimension.
@@ -470,11 +470,11 @@ class LinearLayer(nn.Module):
         """
         Apply the linear projection across the last feature dimensions.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f)``.
         :param kwargs: Additional keyword arguments (unused).
-        :return: Output tensor of shape ``(b, v, t, n, d, f_out)``.
+        :return: Output tensor of shape ``(b, v, t, n, f_out)``.
         """
-        x_dims = x.shape[:5]
+        x_dims = x.shape[:-len(self.in_features)]
 
         # Flatten the feature dimensions, apply linear, then reshape.
         x = x.reshape(*x_dims, self.in_features_tot)

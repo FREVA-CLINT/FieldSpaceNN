@@ -314,11 +314,11 @@ def healpix_plot_zooms_var(input_zooms: Dict[int, torch.Tensor],
     """
     Create HEALPix plots for each variable across zoom levels and save them.
 
-    :param input_zooms: Input tensor dict by zoom with shape ``(b, v, t, n, d, f)``.
-    :param output_zooms: Output tensor dict by zoom with shape ``(b, v, t, n, d, f)``.
-    :param gt_zooms: Ground truth tensor dict by zoom with shape ``(b, v, t, n, d, f)``.
+    :param input_zooms: Input tensor dict by zoom with shape ``(b, v, t, n, f)``.
+    :param output_zooms: Output tensor dict by zoom with shape ``(b, v, t, n, f)``.
+    :param gt_zooms: Ground truth tensor dict by zoom with shape ``(b, v, t, n, f)``.
     :param save_dir: Directory to save plots.
-    :param mask_zooms: Optional mask tensor dict by zoom with shape ``(b, v, t, n, d, m)``.
+    :param mask_zooms: Optional mask tensor dict by zoom with shape ``(b, v, t, n, m)``.
     :param sample_configs: Sampling configuration per zoom.
     :param emb: Optional embedding dictionary for variable names.
     :param plot_name: Base name for plot files.
@@ -328,7 +328,7 @@ def healpix_plot_zooms_var(input_zooms: Dict[int, torch.Tensor],
     :return: List of saved file paths.
     """
     def _is_plot_tensor(x: Any) -> bool:
-        return torch.is_tensor(x) and x.ndim >= 6
+        return torch.is_tensor(x) and x.ndim == 5
 
     if output_zooms is None or gt_zooms is None:
         return []
@@ -378,8 +378,8 @@ def healpix_plot_zooms_var(input_zooms: Dict[int, torch.Tensor],
     if mask_zooms is not None:
         mask_zooms = _align_to_reference(mask_zooms)
 
-    _, v_out, t_out, _, _, _ = output_zooms[ref_zoom].shape
-    _, v_gt, t_gt, _, _, _ = gt_zooms[ref_zoom].shape
+    _, v_out, t_out, _, _ = output_zooms[ref_zoom].shape
+    _, v_gt, t_gt, _, _ = gt_zooms[ref_zoom].shape
     max_vars = min(v_out, v_gt)
     max_ts = min(t_out, t_gt)
 
@@ -422,7 +422,7 @@ def healpix_plot_zooms_var(input_zooms: Dict[int, torch.Tensor],
                     sample_in = min(sample, input_zoom.shape[0] - 1)
                     ts_in = min(int(ts), input_zoom.shape[2] - 1)
                     input_maps[zoom] = input_zoom[
-                        sample_in, var, ts_in, :, 0, 0
+                        sample_in, var, ts_in, :, 0
                     ].float().cpu().numpy()
 
             for zoom in zoom_levels_output_gt:
@@ -437,7 +437,7 @@ def healpix_plot_zooms_var(input_zooms: Dict[int, torch.Tensor],
                 ts_gt = min(int(ts), gt_zoom.shape[2] - 1)
 
                 output_map = output_zoom[
-                    sample_out, var, ts_out, :, 0, :
+                    sample_out, var, ts_out, :, :
                 ].float().cpu().numpy()
                 output_maps[zoom] = (
                     output_map[:, 0]
@@ -445,7 +445,7 @@ def healpix_plot_zooms_var(input_zooms: Dict[int, torch.Tensor],
                     else output_map
                 )
                 gt_maps[zoom] = gt_zoom[
-                    sample_gt, var, ts_gt, :, 0, 0
+                    sample_gt, var, ts_gt, :, 0
                 ].float().cpu().numpy()
 
                 if (
@@ -458,7 +458,7 @@ def healpix_plot_zooms_var(input_zooms: Dict[int, torch.Tensor],
                     if var < mask_zoom.shape[1]:
                         ts_mask = min(int(ts), mask_zoom.shape[2] - 1)
                         mask_maps[zoom] = mask_zoom[
-                            sample_mask, var, ts_mask, :, 0, 0
+                            sample_mask, var, ts_mask, :, 0
                         ].float().cpu().numpy()
 
             save_path = os.path.join(
@@ -495,11 +495,11 @@ def healpix_plot_zooms_time(
 
     Each figure uses timesteps as rows and ``Output``, ``Ground Truth``, and ``Error`` as columns.
 
-    :param input_zooms: Input tensor dict by zoom with shape ``(b, v, t, n, d, f)``.
-    :param output_zooms: Output tensor dict by zoom with shape ``(b, v, t, n, d, f)``.
-    :param gt_zooms: Ground truth tensor dict by zoom with shape ``(b, v, t, n, d, f)``.
+    :param input_zooms: Input tensor dict by zoom with shape ``(b, v, t, n, f)``.
+    :param output_zooms: Output tensor dict by zoom with shape ``(b, v, t, n, f)``.
+    :param gt_zooms: Ground truth tensor dict by zoom with shape ``(b, v, t, n, f)``.
     :param save_dir: Directory to save plots.
-    :param mask_zooms: Optional mask tensor dict by zoom with shape ``(b, v, t, n, d, m)``.
+    :param mask_zooms: Optional mask tensor dict by zoom with shape ``(b, v, t, n, m)``.
     :param sample_configs: Sampling configuration per zoom.
     :param emb: Optional embedding dictionary for variable names.
     :param plot_name: Base name for plot files.
@@ -529,10 +529,10 @@ def healpix_plot_zooms_time(
             n_prediction_channels = int(output_zoom.shape[-1])
             rows = []
             output_series = output_zoom[
-                sample, var, :, :, 0, :
+                sample, var, :, :, :
             ].float().cpu().numpy()
             gt_series = gt_zoom[
-                sample, var, :, :, 0, 0
+                sample, var, :, :, 0
             ].float().cpu().numpy()
             error_series = output_series[..., 0] - gt_series
 

@@ -40,26 +40,6 @@ def _resolve_group_count(num_channels: int, requested_groups: int) -> int:
     return groups
 
 
-def _expand_group_configs(
-    value: Union[Mapping[str, Any], Sequence[Mapping[str, Any]]],
-    n_groups: int,
-    field_name: str,
-) -> List[Dict[str, Any]]:
-    if isinstance(value, Mapping):
-        return [copy.deepcopy(dict(value)) for _ in range(n_groups)]
-
-    if isinstance(value, SequenceCollection) and not isinstance(value, (str, bytes)):
-        if len(value) != n_groups:
-            raise ValueError(
-                f"Expected `{field_name}` to have length {n_groups}, got {len(value)}."
-            )
-        return [copy.deepcopy(dict(v)) for v in value]
-
-    raise TypeError(
-        f"`{field_name}` must be a dict or a list of dicts, got {type(value).__name__}."
-    )
-
-
 def _resolve_variable_index(
     emb: Optional[Mapping[str, Any]],
     batch_size: int,
@@ -134,14 +114,14 @@ class _VariableGroupNorm(nn.Module):
             self.bias = nn.Parameter(torch.zeros(self.n_variables, self.channels))
 
     def forward(self, x: torch.Tensor, emb: Optional[Mapping[str, Any]] = None) -> torch.Tensor:
-        b, v, t, n, d, c = x.shape
-        x_norm = x.permute(0, 1, 2, 5, 3, 4).contiguous().view(b * v * t, c, n, d)
+        b, v, t, n, c = x.shape
+        x_norm = x.movedim(-1, -2).reshape(b * v * t, c, n)
         x_norm = self.group_norm(x_norm)
-        x_norm = x_norm.view(b, v, t, c, n, d).permute(0, 1, 2, 4, 5, 3).contiguous()
+        x_norm = x_norm.reshape(b, v, t, c, n).movedim(-2, -1)
 
         if self.n_variables <= 1:
-            weight = self.weight.view(1, 1, 1, 1, 1, c)
-            bias = self.bias.view(1, 1, 1, 1, 1, c)
+            weight = self.weight.view(1, 1, 1, 1, c)
+            bias = self.bias.view(1, 1, 1, 1, c)
             return x_norm * weight + bias
 
         var_idx = _resolve_variable_index(
@@ -151,8 +131,8 @@ class _VariableGroupNorm(nn.Module):
             n_variables=self.n_variables,
             device=x.device,
         )
-        weight = self.weight[var_idx].unsqueeze(2).unsqueeze(3).unsqueeze(4)
-        bias = self.bias[var_idx].unsqueeze(2).unsqueeze(3).unsqueeze(4)
+        weight = self.weight[var_idx][:, :, None, None]
+        bias = self.bias[var_idx][:, :, None, None]
         return x_norm * weight + bias
 
 
@@ -170,17 +150,16 @@ class MultiZoomHealpixConvConfig:
         residual: bool = True,
         num_groups: int = 8,
         eps: float = 1e-5,
-        n_groups_variables: Optional[List[int]] = None,
+        n_variables: Optional[int] = None,
         rank_space: Optional[int] = None,
         rank_time: Optional[int] = None,
-        rank_depth: Optional[int] = None,
         **kwargs: Any
     ) -> None:
         """
         Store configuration for multi-zoom HEALPix convolution blocks.
 
         A zoom level corresponds to HEALPix ``nside = 2**zoom``. Tensors use the
-        standard framework layout ``(b, v, t, n, d, f)``, where ``n`` is the spatial
+        standard framework layout ``(b, v, t, n, f)``, where ``n`` is the spatial
         HEALPix index count and ``f`` is the feature/channel axis.
 
         :param in_zooms: Input zoom levels for each mapping entry.
@@ -194,10 +173,9 @@ class MultiZoomHealpixConvConfig:
         :param residual: Whether to enable residual connection in each block.
         :param num_groups: Requested number of GroupNorm groups.
         :param eps: Numerical epsilon used by normalization layers.
-        :param n_groups_variables: Number of variables in each variable group.
+        :param n_variables: Number of flattened variable channels.
         :param rank_space: Optional rank applied on the neighborhood-space axis.
         :param rank_time: Optional rank applied on the time axis.
-        :param rank_depth: Optional rank applied on the depth axis.
         :param kwargs: Additional attributes forwarded to the base/block constructors.
         :return: None.
         """
@@ -212,10 +190,9 @@ class MultiZoomHealpixConvConfig:
         self.residual: bool
         self.num_groups: int
         self.eps: float
-        self.n_groups_variables: Optional[List[int]]
+        self.n_variables: Optional[int]
         self.rank_space: Optional[int]
         self.rank_time: Optional[int]
-        self.rank_depth: Optional[int]
 
         inputs = copy.deepcopy(locals())
         for input_name, value in inputs.items():
@@ -236,10 +213,9 @@ class MultiZoomHealpixConvBase(nn.Module):
         target_features: Union[int, Sequence[int]],
         out_zooms: Optional[Sequence[int]] = None,
         share_weights: bool = False,
-        n_groups_variables: Sequence[int] = (1,),
+        n_variables: int = 1,
         rank_space: Union[Optional[int], Sequence[Optional[int]]] = None,
         rank_time: Union[Optional[int], Sequence[Optional[int]]] = None,
-        rank_depth: Union[Optional[int], Sequence[Optional[int]]] = None,
         **block_kwargs: Any
     ) -> None:
         """
@@ -249,9 +225,7 @@ class MultiZoomHealpixConvBase(nn.Module):
         Mapping is index-based: ``in_zooms[i] -> target_zooms[i]``.
 
         Forward accepts:
-        - ``Dict[int, Tensor]`` with tensors shaped ``(b, v, t, n, d, f)``
-        - ``List[Dict[int, Tensor]]`` for variable groups used by the framework
-        - ``List[Tensor]`` aligned by zoom index
+        - ``Dict[int, Tensor]`` with tensors shaped ``(b, v, t, n, f)``
 
         It returns the same outer structure with transformed tensors.
 
@@ -262,10 +236,9 @@ class MultiZoomHealpixConvBase(nn.Module):
         :param in_features: Input feature counts (scalar or per-level list).
         :param target_features: Output feature counts (scalar or per-level list).
         :param share_weights: If true, share weights only across compatible mappings.
-        :param n_groups_variables: Number of variables in each input variable group.
-        :param rank_space: Optional per-group neighborhood-space rank(s).
-        :param rank_time: Optional per-group time rank(s).
-        :param rank_depth: Optional per-group depth rank(s).
+        :param n_variables: Number of flattened variable channels.
+        :param rank_space: Optional neighborhood-space rank.
+        :param rank_time: Optional time rank.
         :param block_kwargs: Additional kwargs forwarded to ``HealpixConvBlock``.
             For neighborhood convs, provide ``grid_layers`` (dict/module-dict keyed by zoom)
             or ``grid_layer`` (single layer).
@@ -276,16 +249,7 @@ class MultiZoomHealpixConvBase(nn.Module):
         self.x_zooms: List[int] = [int(z) for z in x_zooms]
         self.in_zooms: List[int] = [int(z) for z in in_zooms]
         self.target_zooms: List[int] = [int(z) for z in target_zooms]
-        self.n_groups_variables: List[int] = [int(v) for v in n_groups_variables]
         self.out_zooms: List[int] = self.target_zooms if out_zooms is None else [int(z) for z in out_zooms]
-
-        if len(self.n_groups_variables) == 0:
-            raise ValueError("`n_groups_variables` must contain at least one group.")
-        if any(n <= 0 for n in self.n_groups_variables):
-            raise ValueError(f"`n_groups_variables` must contain positive values, got {self.n_groups_variables}.")
-        rank_space_groups: List[Optional[int]] = _expand_to_list(rank_space, len(self.n_groups_variables), "rank_space")
-        rank_time_groups: List[Optional[int]] = _expand_to_list(rank_time, len(self.n_groups_variables), "rank_time")
-        rank_depth_groups: List[Optional[int]] = _expand_to_list(rank_depth, len(self.n_groups_variables), "rank_depth")
 
         if len(self.in_zooms) != len(self.target_zooms):
             raise ValueError(
@@ -309,57 +273,44 @@ class MultiZoomHealpixConvBase(nn.Module):
         self.share_weights: bool = share_weights
 
         block_kwargs = dict(block_kwargs)
-        layer_confs_groups = _expand_group_configs(
-            block_kwargs.pop("layer_confs", {}),
-            len(self.n_groups_variables),
-            "layer_confs",
-        )
+        layer_confs = block_kwargs.pop("layer_confs", {})
         grid_layers = block_kwargs.pop("grid_layers", None)
         default_grid_layer = block_kwargs.pop("grid_layer", None)
         use_neighborhood = bool(block_kwargs.get("use_neighborhood", True))
 
-        self.blocks_groups: nn.ModuleList = nn.ModuleList()
-        for group_idx, n_variables in enumerate(self.n_groups_variables):
-            group_blocks: nn.ModuleList = nn.ModuleList()
-            shared_blocks: Dict[Tuple[int, int, int, int, int], HealpixConvBlock] = {}
-            group_layer_confs = copy.deepcopy(layer_confs_groups[group_idx])
+        self.blocks = nn.ModuleList()
+        shared_blocks: Dict[Tuple[int, int, int, int, int], HealpixConvBlock] = {}
+        for in_zoom, target_zoom in zip(self.in_zooms, self.target_zooms):
+            in_ch = self.in_features_dict[in_zoom]
+            out_ch = self.target_features_dict[target_zoom]
+            grid_layer = self._resolve_grid_layer(
+                target_zoom=target_zoom,
+                grid_layers=grid_layers,
+                default_grid_layer=default_grid_layer,
+                use_neighborhood=use_neighborhood,
+            )
 
-            for idx, (in_zoom, target_zoom) in enumerate(zip(self.in_zooms, self.target_zooms)):
-                in_ch = self.in_features_dict[in_zoom]
-                out_ch = self.target_features_dict[target_zoom]
-                grid_layer = self._resolve_grid_layer(
+            share_key = (in_zoom, target_zoom, in_ch, out_ch, id(grid_layer))
+            if self.share_weights and share_key in shared_blocks:
+                block = shared_blocks[share_key]
+            else:
+                block = HealpixConvBlock(
+                    in_zoom=in_zoom,
                     target_zoom=target_zoom,
-                    grid_layers=grid_layers,
-                    default_grid_layer=default_grid_layer,
-                    use_neighborhood=use_neighborhood,
+                    in_features=in_ch,
+                    out_features=out_ch,
+                    grid_layer=grid_layer,
+                    n_variables=n_variables,
+                    rank_space=rank_space,
+                    rank_time=rank_time,
+                    layer_confs=copy.deepcopy(layer_confs),
+                    **block_kwargs,
                 )
+                if self.share_weights:
+                    shared_blocks[share_key] = block
 
-                share_key = (in_zoom, target_zoom, in_ch, out_ch, id(grid_layer))
-                if self.share_weights and share_key in shared_blocks:
-                    block = shared_blocks[share_key]
-                else:
-                    block = HealpixConvBlock(
-                        in_zoom=in_zoom,
-                        target_zoom=target_zoom,
-                        in_features=in_ch,
-                        out_features=out_ch,
-                        grid_layer=grid_layer,
-                        n_variables=n_variables,
-                        rank_space=rank_space_groups[group_idx],
-                        rank_time=rank_time_groups[group_idx],
-                        rank_depth=rank_depth_groups[group_idx],
-                        layer_confs=copy.deepcopy(group_layer_confs),
-                        **block_kwargs,
-                    )
-                    if self.share_weights:
-                        shared_blocks[share_key] = block
+            self.blocks.append(block)
 
-                group_blocks.append(block)
-
-            self.blocks_groups.append(group_blocks)
-
-        # Backward-compatible alias for single-group access patterns.
-        self.blocks: nn.ModuleList = self.blocks_groups[0]
 
     @staticmethod
     def _resolve_grid_layer(
@@ -428,47 +379,13 @@ class MultiZoomHealpixConvBase(nn.Module):
 
     def forward(
         self,
-        inputs: List[Mapping[Any, torch.Tensor]],
-        sample_configs: Optional[Mapping[Any, Any]] = None,
-        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
-        **kwargs: Any
-    ) -> List[Dict[Any, torch.Tensor]]:
-        """
-        Apply per-zoom HEALPix convolution blocks to zoom groups.
-
-        Inputs must be a list of dictionaries mapping ``zoom -> tensor``, where
-        tensors use shape ``(b, v, t, n, d, f)``.
-        Zooms not listed in ``self.in_zooms`` are passed through unchanged.
-
-        :param inputs: List of per-group zoom tensor mappings.
-        :param sample_configs: Sampling config dictionary indexed by zoom.
-        :param emb_groups: Optional list of embedding dictionaries per group.
-        :param kwargs: Extra unused kwargs for compatibility with existing block calls.
-        :return: List of output zoom mappings.
-        """
-
-        if emb_groups is None:
-            emb_groups = [None] * len(inputs)
-
-        if len(self.blocks_groups) not in (1, len(inputs)):
-            raise ValueError(
-                f"Expected number of input groups ({len(inputs)}) to match `n_groups_variables` "
-                f"({len(self.blocks_groups)}), or define a single shared group."
-            )
-
-        outputs_groups: List[Dict[Any, torch.Tensor]] = []
-        for idx, group_inputs in enumerate(inputs):
-            group_blocks = self.blocks_groups[idx] if len(self.blocks_groups) > 1 else self.blocks_groups[0]
-            emb = emb_groups[idx] if idx < len(emb_groups) else None
-            outputs = self._forward_mapping(
-                group_inputs,
-                blocks=group_blocks,
-                sample_configs=sample_configs,
-                emb=emb,
-            )
-            outputs_groups.append(self._select_out_zooms(outputs))
-
-        return outputs_groups
+        x_zooms: Mapping[int, torch.Tensor],
+        sample_configs: Optional[Mapping[int, Any]] = None,
+        emb: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Dict[int, torch.Tensor]:
+        outputs = self._forward_mapping(x_zooms, blocks=self.blocks, sample_configs=sample_configs, emb=emb)
+        return self._select_out_zooms(outputs)
 
 
 class HealpixConvBlock(nn.Module):
@@ -488,7 +405,6 @@ class HealpixConvBlock(nn.Module):
         n_variables: int = 1,
         rank_space: Optional[int] = None,
         rank_time: Optional[int] = None,
-        rank_depth: Optional[int] = None,
         fac_mode: str = "Tucker",
         layer_confs: Optional[Dict[str, Any]] = None,
     ) -> None:
@@ -504,7 +420,7 @@ class HealpixConvBlock(nn.Module):
         projection (1x1-style channel projection) when channel count changes and/or
         when resampling is performed.
 
-        Input/Output tensor shape: ``(b, v, t, n, d, f)``.
+        Input/Output tensor shape: ``(b, v, t, n, f)``.
 
         Defaults follow modern ConvNet practice:
         - norm: GroupNorm (switchable to LayerNorm)
@@ -525,7 +441,6 @@ class HealpixConvBlock(nn.Module):
         :param n_variables: Number of variables for variable-specific parameters.
         :param rank_space: Optional rank applied on the neighborhood-space axis.
         :param rank_time: Optional rank applied on the time axis.
-        :param rank_depth: Optional rank applied on the depth axis.
         :param fac_mode: Factorization mode forwarded to the projection layers.
         :param layer_confs: Optional `get_layer` configuration dictionary.
         :return: None.
@@ -554,10 +469,9 @@ class HealpixConvBlock(nn.Module):
         self.n_variables: int = int(n_variables)
         self.rank_space: Optional[int] = rank_space
         self.rank_time: Optional[int] = rank_time
-        self.rank_depth: Optional[int] = rank_depth
         self.layer_confs: Dict[str, Any] = copy.deepcopy(layer_confs) if layer_confs is not None else {}
         self.layer_confs["n_variables"] = self.n_variables
-        self.layer_confs["ranks"] = [self.rank_time, self.rank_space, self.rank_depth, None, None]
+        self.layer_confs["ranks"] = [self.rank_time, self.rank_space, None, None]
         self.layer_confs["fac_mode"] = fac_mode
 
         if self.use_neighborhood:
@@ -576,11 +490,11 @@ class HealpixConvBlock(nn.Module):
         self.norm2: nn.Module = self._build_norm(self.out_features, num_groups, eps)
         self.activation: nn.Module = nn.SiLU() if act == "silu" else nn.GELU()
 
-        conv1_in_features = [1, self.kernel_size, 1, self.in_features]
-        conv2_in_features = [1, self.kernel_size, 1, self.out_features]
-        conv_out_features = [1, 1, 1, self.out_features]
-        skip_in_features = [1, 1, 1, self.in_features]
-        skip_out_features = [1, 1, 1, self.out_features]
+        conv1_in_features = [1, self.kernel_size, self.in_features]
+        conv2_in_features = [1, self.kernel_size, self.out_features]
+        conv_out_features = [1, 1, self.out_features]
+        skip_in_features = [1, 1, self.in_features]
+        skip_out_features = [1, 1, self.out_features]
 
         self.conv1: nn.Module = get_layer(
             conv1_in_features,
@@ -637,11 +551,11 @@ class HealpixConvBlock(nn.Module):
         
     @staticmethod
     def _squeeze_trailing_singletons(x: torch.Tensor) -> torch.Tensor:
-        while x.ndim > 6 and x.shape[-2] == 1:
+        while x.ndim > 5 and x.shape[-2] == 1:
             x = x.squeeze(-2)
-        if x.ndim != 6:
+        if x.ndim != 5:
             raise ValueError(
-                f"Expected 6D tensor after layer projection, got shape {tuple(x.shape)}."
+                f"Expected 5D tensor after layer projection, got shape {tuple(x.shape)}."
             )
         return x
 
@@ -676,12 +590,10 @@ class HealpixConvBlock(nn.Module):
                     f"Cannot downsample from zoom {self.in_zoom} to {self.target_zoom}: "
                     f"spatial dimension {x.shape[3]} is not divisible by {factor}."
                 )
-            return x.view(*x.shape[:3], -1, factor, *x.shape[-2:]).mean(dim=-3)
+            return x.unflatten(3, (-1, factor)).mean(dim=4)
 
         factor = 4 ** (self.target_zoom - self.in_zoom)
-        x_up = x.view(*x.shape[:3], -1, 1, *x.shape[-2:])
-        x_up = x_up.expand(-1, -1, -1, -1, factor, -1, -1)
-        return x_up.reshape(*x.shape[:3], -1, *x.shape[-2:])
+        return x.repeat_interleave(factor, dim=3)
 
     def _apply_conv(
         self,
@@ -691,12 +603,12 @@ class HealpixConvBlock(nn.Module):
         sample_config: Optional[Mapping[str, Any]] = None
     ) -> torch.Tensor:
         if not self.use_neighborhood:
-            y = self._apply_layer(layer, x, emb=emb, sample_config=sample_config)
+            y = self._apply_layer(layer, x.unsqueeze(-2).unsqueeze(-2), emb=emb, sample_config=sample_config)
             return self._squeeze_trailing_singletons(y)
 
         sample_config = {} if sample_config is None else sample_config
         x_nh, _ = self.grid_layer.get_nh(x, input_zoom=self.target_zoom, **sample_config)
-        x_nh = x_nh.permute(0, 1, 2, 3, 5, 4, 6).contiguous()
+        x_nh = x_nh.unsqueeze(4)
         y = self._apply_layer(layer, x_nh, emb=emb, sample_config=sample_config)
         return self._squeeze_trailing_singletons(y)
 
@@ -709,15 +621,15 @@ class HealpixConvBlock(nn.Module):
         """
         Apply pre-activation residual HEALPix convolution.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f_in)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f_in)``.
         :param sample_config: Optional sampling config for neighborhood lookup
             (for example, patch indices and zoom sampling metadata).
         :param emb: Optional embedding dictionary containing ``VariableEmbedder``.
-        :return: Tensor of shape ``(b, v, t, n_target, d, f_out)``.
+        :return: Tensor of shape ``(b, v, t, n_target, f_out)``.
         """
-        if x.ndim != 6:
+        if x.ndim != 5:
             raise ValueError(
-                f"Expected 6D input `(b, v, t, n, d, f)`, got shape {tuple(x.shape)}."
+                f"Expected 5D input `(b, v, t, n, f)`, got shape {tuple(x.shape)}."
             )
         if x.shape[-1] != self.in_features:
             raise ValueError(
@@ -727,7 +639,7 @@ class HealpixConvBlock(nn.Module):
         x = self._resample(x)
         emb = self._get_emb_for_variables(x, emb)
         residual = (
-            self._squeeze_trailing_singletons(self._apply_layer(self.skip_projection, x, emb=emb))
+            self._squeeze_trailing_singletons(self._apply_layer(self.skip_projection, x.unsqueeze(-2).unsqueeze(-2), emb=emb))
             if self.residual
             else None
         )

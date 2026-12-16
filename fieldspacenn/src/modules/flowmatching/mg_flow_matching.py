@@ -196,15 +196,6 @@ class MGFlowMatching:
             )
         return projected
 
-    def project_residual_groups(
-        self,
-        groups: Sequence[Optional[Mapping[int, torch.Tensor]]],
-    ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        """Apply the residual projection to every populated group."""
-        if not self.hard_residual_constraints:
-            return list(groups)
-        return [self.project_residuals(group) if group else None for group in groups]
-
     @staticmethod
     def _stat_from_definition(definition: Any, statistic: str) -> Optional[Any]:
         if not isinstance(definition, Mapping):
@@ -251,12 +242,12 @@ class MGFlowMatching:
 
     @staticmethod
     def _variable_names(
-        emb_group: Optional[Mapping[str, Any]],
+        emb: Optional[Mapping[str, Any]],
     ) -> Optional[Sequence[Any]]:
-        if emb_group is None or "variable_names_sampled" not in emb_group:
+        if emb is None or "variable_names_sampled" not in emb:
             return None
         names = []
-        for name in emb_group["variable_names_sampled"]:
+        for name in emb["variable_names_sampled"]:
             if isinstance(name, str):
                 names.append(name)
             elif isinstance(name, Sequence):
@@ -273,6 +264,7 @@ class MGFlowMatching:
         norm_dict: Optional[Mapping[Any, Any]] = None,
         statistic: str = "std",
         allow_global: bool = False,
+        level_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Resolve a normalization statistic and broadcast it to a model tensor."""
         norm_dict = self.norm_dict if norm_dict is None else norm_dict
@@ -300,12 +292,13 @@ class MGFlowMatching:
                     norm_dict,
                     statistic,
                     allow_global,
+                    level_indices[batch_index] if level_indices is not None and level_indices.ndim == 2 else level_indices,
                 )
                 for batch_index in range(tensor.shape[0])
             ]
             if all(scale.ndim == 0 for scale in batch_scales):
                 if allow_global:
-                    return torch.stack(batch_scales).view(-1, 1, 1, 1, 1, 1)
+                    return torch.stack(batch_scales).view(-1, 1, 1, 1, 1)
                 return batch_scales[0]
             return torch.cat(batch_scales, dim=0)
 
@@ -315,7 +308,7 @@ class MGFlowMatching:
         if stat_values is None:
             names = list(variable_names) if variable_names is not None else list(definition)
             stat_values = []
-            for name in names:
+            for channel, name in enumerate(names):
                 variable_definition = definition[name]
                 if isinstance(variable_definition, Mapping):
                     variable_zoom_key: Any = (
@@ -331,9 +324,15 @@ class MGFlowMatching:
                         variable_definition = variable_definition.get(
                             variable_zoom_key, variable_definition
                         )
-                stat_values.append(
-                    self._stat_from_definition(variable_definition, statistic)
-                )
+                value = self._stat_from_definition(variable_definition, statistic)
+                if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+                    if level_indices is None:
+                        if len(value) != 1:
+                            raise ValueError(f"Normalization {statistic} for {name!r} requires a channel level index")
+                        value = value[0]
+                    else:
+                        value = value[int(level_indices[channel])]
+                stat_values.append(value)
 
         if stat_values is None or (
             isinstance(stat_values, Sequence)
@@ -343,115 +342,70 @@ class MGFlowMatching:
             raise ValueError(f"Could not find normalization {statistic} for zoom {zoom}.")
 
         value = torch.as_tensor(stat_values, device=tensor.device, dtype=tensor.dtype)
-        n_variables, n_depths = tensor.shape[1], tensor.shape[-2]
         if value.ndim == 0:
             return value
-        if value.ndim == 1:
-            if value.shape[0] == n_variables:
-                return value.view(1, n_variables, 1, 1, 1, 1)
-            if n_variables == 1 and value.shape[0] == n_depths:
-                return value.view(1, 1, 1, 1, n_depths, 1)
-        if (
-            value.ndim == 2
-            and value.shape[0] == n_variables
-            and value.shape[1] in {1, n_depths}
-        ):
-            return value.view(1, n_variables, 1, 1, value.shape[1], 1)
-        raise ValueError(
-            f"Normalization {statistic} shape {tuple(value.shape)} cannot broadcast to "
-            f"zoom {zoom} tensor shape {tuple(tensor.shape)}."
-        )
+        if value.numel() == tensor.shape[1]:
+            return value.reshape(1, tensor.shape[1], 1, 1, 1)
+        raise ValueError(f"Normalization {statistic} at zoom {zoom} must match the variable channels")
 
-    def encode_temporal_differences(
-        self,
-        data_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        mask_groups: Optional[Sequence[Optional[Mapping[int, torch.Tensor]]]],
-        emb_groups: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
-    ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        """Replace masked values after the first timestep with normalized differences."""
+    def encode_temporal_differences(self, fields, masks, emb=None):
         if not self.temporal_difference:
-            return [group.copy() if group else None for group in data_groups]
-        if mask_groups is None:
-            raise ValueError("Temporal differences require masks.")
+            return dict(fields)
+        if not masks:
+            raise ValueError("Temporal differences require masks")
+        names = self._variable_names(emb)
+        levels = None if emb is None else emb.get("level_indices")
+        encoded: Dict[int, torch.Tensor] = {}
+        for zoom, tensor in fields.items():
+            mean = self._normalization_scale(
+                int(zoom), tensor, names, self.difference_norm_dict, "mean", True, levels
+            )
+            std = self._normalization_scale(
+                int(zoom), tensor, names, self.difference_norm_dict, "std", True, levels
+            )
+            field = tensor.clone()
+            difference = (tensor[:, :, 1:] - tensor[:, :, :-1] - mean) / std
+            generated = ~self._known_mask(masks[zoom][:, :, 1:])
+            field[:, :, 1:] = torch.where(
+                generated.expand_as(difference), difference, tensor[:, :, 1:]
+            )
+            encoded[int(zoom)] = field
+        return encoded
 
-        emb_groups = emb_groups or [None] * len(data_groups)
-        encoded_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        for group, masks, embedding in zip(data_groups, mask_groups, emb_groups):
-            if not group:
-                encoded_groups.append(group)
-                continue
-            if not masks:
-                raise ValueError("Temporal differences require a mask for every data group.")
-
-            names = self._variable_names(embedding)
-            encoded_group: Dict[int, torch.Tensor] = {}
-            for zoom, tensor in group.items():
-                mean = self._normalization_scale(
-                    int(zoom), tensor, names, self.difference_norm_dict, "mean", True
-                )
-                std = self._normalization_scale(
-                    int(zoom), tensor, names, self.difference_norm_dict, "std", True
-                )
-                encoded = tensor.clone()
-                difference = (tensor[:, :, 1:] - tensor[:, :, :-1] - mean) / std
-                generated = ~self._known_mask(masks[zoom][:, :, 1:])
-                encoded[:, :, 1:] = torch.where(
-                    generated.expand_as(difference), difference, tensor[:, :, 1:]
-                )
-                encoded_group[int(zoom)] = encoded
-            encoded_groups.append(encoded_group)
-        return encoded_groups
-
-    def decode_temporal_differences(
-        self,
-        data_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        mask_groups: Optional[Sequence[Optional[Mapping[int, torch.Tensor]]]],
-        emb_groups: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
-    ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        """Reconstruct absolute masked values from normalized one-step differences."""
+    def decode_temporal_differences(self, fields, masks, emb=None):
         if not self.temporal_difference:
-            return [group.copy() if group else None for group in data_groups]
-        if mask_groups is None:
-            raise ValueError("Temporal differences require masks.")
-
-        emb_groups = emb_groups or [None] * len(data_groups)
-        decoded_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        for group, masks, embedding in zip(data_groups, mask_groups, emb_groups):
-            if not group:
-                decoded_groups.append(group)
-                continue
-            if not masks:
-                raise ValueError("Temporal differences require a mask for every data group.")
-
-            names = self._variable_names(embedding)
-            decoded_group: Dict[int, torch.Tensor] = {}
-            for zoom, tensor in group.items():
-                mean = self._normalization_scale(
-                    int(zoom), tensor, names, self.difference_norm_dict, "mean", True
+            return dict(fields)
+        if not masks:
+            raise ValueError("Temporal differences require masks")
+        names = self._variable_names(emb)
+        levels = None if emb is None else emb.get("level_indices")
+        decoded: Dict[int, torch.Tensor] = {}
+        for zoom, tensor in fields.items():
+            mean = self._normalization_scale(
+                int(zoom), tensor, names, self.difference_norm_dict, "mean", True, levels
+            )
+            std = self._normalization_scale(
+                int(zoom), tensor, names, self.difference_norm_dict, "std", True, levels
+            )
+            steps = [tensor[:, :, :1]]
+            for time_index in range(1, tensor.shape[2]):
+                generated = ~self._known_mask(
+                    masks[zoom][:, :, time_index:time_index + 1]
                 )
-                std = self._normalization_scale(
-                    int(zoom), tensor, names, self.difference_norm_dict, "std", True
+                reconstructed = (
+                    steps[-1]
+                    + tensor[:, :, time_index:time_index + 1] * std
+                    + mean
                 )
-                steps = [tensor[:, :, :1]]
-                for time_index in range(1, tensor.shape[2]):
-                    generated = ~self._known_mask(
-                        masks[zoom][:, :, time_index:time_index + 1]
+                steps.append(
+                    torch.where(
+                        generated.expand_as(reconstructed),
+                        reconstructed,
+                        tensor[:, :, time_index:time_index + 1],
                     )
-                    reconstructed = (
-                        steps[-1]
-                        + tensor[:, :, time_index:time_index + 1] * std
-                        + mean
-                    )
-                    steps.append(
-                        torch.where(
-                            generated.expand_as(reconstructed),
-                            reconstructed,
-                            tensor[:, :, time_index:time_index + 1],
-                        )
-                    )
-                decoded_group[int(zoom)] = torch.cat(steps, dim=2)
-            decoded_groups.append(decoded_group)
-        return decoded_groups
+                )
+            decoded[int(zoom)] = torch.cat(steps, dim=2)
+        return decoded
 
     def _generate_normalized_shared_noise(
         self,
@@ -459,6 +413,7 @@ class MGFlowMatching:
         zooms: Sequence[int],
         variable_names: Optional[Sequence[Any]],
         unit_variance: bool = False,
+        level_indices: Optional[torch.Tensor] = None,
     ) -> Dict[int, torch.Tensor]:
         """Build shared pyramid fields and normalize them to configured scales."""
         max_zoom = zooms[0]
@@ -511,6 +466,7 @@ class MGFlowMatching:
                     zoom,
                     component,
                     variable_names,
+                    level_indices=level_indices,
                 )
             )
             noise_zooms[zoom] = component * (noise_scale / raw_std)
@@ -522,11 +478,12 @@ class MGFlowMatching:
         x_zooms: Mapping[int, torch.Tensor],
         variable_names: Optional[Sequence[Any]] = None,
         spatial_scales: Optional[Mapping[int, torch.Tensor]] = None,
+        level_indices: Optional[torch.Tensor] = None,
     ) -> Dict[int, torch.Tensor]:
         """
         Generate Gaussian noise per zoom level.
 
-        :param x_zooms: Input tensors per zoom of shape ``(b, v, t, n, d, f)``.
+        :param x_zooms: Input tensors per zoom of shape ``(b, v, t, n, f)``.
         :param variable_names: Optional variable names matching the tensor variable axis.
         :param spatial_scales: Optional per-zoom scales broadcastable to the input
             tensors. When provided, unit-variance noise is generated at every zoom
@@ -546,7 +503,7 @@ class MGFlowMatching:
             if spatial_scales is None and self.norm_dict is not None:
                 noise_zooms = {
                     int(zoom): noise * self._normalization_scale(
-                        int(zoom), noise, variable_names
+                        int(zoom), noise, variable_names, level_indices=level_indices
                     )
                     for zoom, noise in noise_zooms.items()
                 }
@@ -562,10 +519,10 @@ class MGFlowMatching:
 
         zooms = sorted((int(zoom) for zoom in x_zooms.keys()), reverse=True)
         for zoom in zooms:
-            if x_zooms[zoom].ndim != 6:
+            if x_zooms[zoom].ndim != 5:
                 raise ValueError(
                     "Shared multizoom noise expects tensors with shape "
-                    f"(b, v, t, n, d, f), but zoom {zoom} has shape "
+                    f"(b, v, t, n, f), but zoom {zoom} has shape "
                     f"{tuple(x_zooms[zoom].shape)}."
                 )
 
@@ -576,6 +533,7 @@ class MGFlowMatching:
                 zooms,
                 variable_names,
                 unit_variance=spatial_scales is not None,
+                level_indices=level_indices,
             )
             return self.project_residuals(
                 self._apply_spatial_noise_scales(
@@ -594,7 +552,7 @@ class MGFlowMatching:
             higher = x_zooms[higher_zoom]
             current = x_zooms[zoom]
 
-            compatible_dimensions = (0, 1, 4, 5)
+            compatible_dimensions = (0, 1, 4)
             mismatched_dimensions = [
                 dimension
                 for dimension in compatible_dimensions
@@ -603,7 +561,7 @@ class MGFlowMatching:
             if mismatched_dimensions:
                 raise ValueError(
                     "Cannot share noise between zooms "
-                    f"{higher_zoom} and {zoom}: batch, variable, depth, and "
+                    f"{higher_zoom} and {zoom}: batch, variable, and "
                     "feature dimensions must match, but got shapes "
                     f"{tuple(higher.shape)} and {tuple(current.shape)}."
                 )
@@ -636,8 +594,7 @@ class MGFlowMatching:
                     overlap,
                     current.shape[3],
                     spatial_factor,
-                    higher.shape[4],
-                    higher.shape[5],
+                    higher.shape[-1],
                 ).mean(dim=4)
                 current_noise[:, :, -overlap:] = pooled_overlap.to(dtype=current.dtype)
 
@@ -710,11 +667,11 @@ class MGFlowMatching:
 
     def noise_scales_from_embedding(
         self,
-        emb_group: Optional[Mapping[str, Any]],
+        emb: Optional[Mapping[str, Any]],
     ) -> Optional[Mapping[int, torch.Tensor]]:
-        if self.noise_scale_embed_key is None or not emb_group:
+        if self.noise_scale_embed_key is None or not emb:
             return None
-        conditioning = emb_group.get(self.noise_scale_embed_key)
+        conditioning = emb.get(self.noise_scale_embed_key)
         if conditioning is None:
             return None
         if not isinstance(conditioning, Mapping):
@@ -728,19 +685,20 @@ class MGFlowMatching:
             )
         return scales
 
-    def generate_noise_for_group(
+    def generate_field_noise(
         self,
         x_zooms: Mapping[int, torch.Tensor],
-        emb_group: Optional[Mapping[str, Any]] = None,
+        emb: Optional[Mapping[str, Any]] = None,
         spatial_scales: Any = _SPATIAL_SCALES_FROM_EMBEDDING,
     ) -> Dict[int, torch.Tensor]:
         """Generate noise using variable metadata and optional explicit scales."""
         if spatial_scales is _SPATIAL_SCALES_FROM_EMBEDDING:
-            spatial_scales = self.noise_scales_from_embedding(emb_group)
+            spatial_scales = self.noise_scales_from_embedding(emb)
         return self.generate_noise(
             x_zooms,
-            self._variable_names(emb_group),
+            self._variable_names(emb),
             spatial_scales=spatial_scales,
+            level_indices=None if emb is None else emb.get("level_indices"),
         )
 
     def apply_mask_to_noise(
@@ -839,317 +797,74 @@ class MGFlowMatching:
             for zoom in x_t_zooms.keys()
         }
 
-    def _with_time_embedding(
-        self,
-        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]],
-        n_groups: int,
-        times: torch.Tensor,
-        conditioning_groups: Optional[
-            Sequence[Optional[Mapping[str, Mapping[int, torch.Tensor]]]]
-        ] = None,
-    ) -> List[Dict[str, Any]]:
-        """
-        Return embedding groups with the flow time injected.
-
-        :param emb_groups: Optional original embedding groups.
-        :param n_groups: Number of data groups.
-        :param times: Continuous times of shape ``(b,)``.
-        :param conditioning_groups: Optional deterministic ``mu``/``s`` sidecars.
-        :return: Embedding groups containing ``self.time_embed_key``.
-        """
-        if emb_groups is None:
-            emb_groups = [{} for _ in range(n_groups)]
-
-        if conditioning_groups is not None and len(conditioning_groups) != n_groups:
-            raise ValueError(
-                "Conditioning groups must match the number of data groups."
-            )
-
-        output: List[Dict[str, Any]] = []
-        for group_index, emb in enumerate(emb_groups):
-            emb_out = dict(emb) if emb else {}
-            emb_out[self.time_embed_key] = times
-            conditioning = (
-                conditioning_groups[group_index]
-                if conditioning_groups is not None
-                else emb_out.get(self.conditioning_embed_key)
-                if self.conditioning_embed_key
-                else None
-            )
+    def _with_time_embedding(self, emb, times, conditioning=None):
+        output = dict(emb or {})
+        output[self.time_embed_key] = times
+        if self.conditioning_embed_key is not None:
+            conditioning = conditioning if conditioning is not None else output.get(self.conditioning_embed_key)
             if isinstance(conditioning, Mapping):
-                conditioning_out = dict(conditioning)
-                scale_fields = conditioning.get("s")
-                if (
-                    self.scale_std_by_one_minus_tau
-                    and isinstance(scale_fields, Mapping)
-                ):
-                    conditioning_out["s"] = {
-                        zoom: scale
-                        * (1.0 - self._expand_time_like(times, scale))
-                        for zoom, scale in scale_fields.items()
+                output[self.conditioning_embed_key] = dict(conditioning)
+                if self.scale_std_by_one_minus_tau and isinstance(conditioning.get("s"), Mapping):
+                    output[self.conditioning_embed_key]["s"] = {
+                        zoom: scale * (1 - self._expand_time_like(times, scale))
+                        for zoom, scale in conditioning["s"].items()
                     }
-                if self.conditioning_embed_key:
-                    emb_out[self.conditioning_embed_key] = conditioning_out
-            output.append(emb_out)
         return output
 
-    def _append_input_conditioning(
-        self,
-        x_t_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        emb_groups: Sequence[Mapping[str, Any]],
-    ) -> List[Optional[Dict[int, torch.Tensor]]]:
+    def _append_input_conditioning(self, fields, emb):
         if not self.input_conditioning_fields:
-            return list(x_t_groups)
+            return fields
+        conditioning = emb.get(self.conditioning_embed_key)
+        if not isinstance(conditioning, Mapping):
+            raise ValueError(f"Embedding {self.conditioning_embed_key!r} must contain conditioning maps")
+        result = {}
+        for zoom, state in fields.items():
+            channels = [state]
+            for name in self.input_conditioning_fields:
+                maps = conditioning.get(name, {})
+                field = maps.get(zoom, maps.get(str(zoom)))
+                if not isinstance(field, torch.Tensor) or field.shape != state.shape:
+                    raise ValueError(f"Conditioning field {name!r} at zoom {zoom} must match the flow state")
+                channels.append(field)
+            result[zoom] = torch.cat(channels, dim=-1)
+        return result
 
-        conditioned_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        for group_index, x_t_zooms in enumerate(x_t_groups):
-            if not x_t_zooms:
-                conditioned_groups.append(None)
-                continue
-
-            conditioning = emb_groups[group_index].get(self.conditioning_embed_key)
-            if not isinstance(conditioning, Mapping):
-                raise ValueError(
-                    f"Embedding {self.conditioning_embed_key!r} must contain "
-                    "deterministic conditioning maps."
-                )
-
-            field_maps: Dict[str, Mapping[int, torch.Tensor]] = {}
-            for field_name in self.input_conditioning_fields:
-                field_map = conditioning.get(field_name)
-                if not isinstance(field_map, Mapping):
-                    raise ValueError(
-                        f"Input conditioning field {field_name!r} must be a zoom mapping."
-                    )
-                field_maps[field_name] = field_map
-
-            conditioned_zooms: Dict[int, torch.Tensor] = {}
-            for zoom, state in x_t_zooms.items():
-                channels = [state]
-                for field_name in self.input_conditioning_fields:
-                    field_map = field_maps[field_name]
-                    field = field_map.get(zoom, field_map.get(str(zoom)))
-                    if not isinstance(field, torch.Tensor):
-                        raise ValueError(
-                            f"Input conditioning field {field_name!r} is missing zoom {zoom}."
-                        )
-                    if field.shape != state.shape:
-                        raise ValueError(
-                            f"Input conditioning shape at zoom {zoom} must match the "
-                            f"flow state: {tuple(field.shape)} != {tuple(state.shape)}."
-                        )
-                    channels.append(field)
-                conditioned_zooms[int(zoom)] = torch.cat(channels, dim=-1)
-            conditioned_groups.append(conditioned_zooms)
-        return conditioned_groups
-
-    @staticmethod
-    def _select_state_channels(
-        output_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        state_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-    ) -> List[Optional[Dict[int, torch.Tensor]]]:
-        if len(output_groups) != len(state_groups):
-            raise ValueError("Velocity output and flow-state group counts must match.")
-        selected_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        for output_zooms, state_zooms in zip(output_groups, state_groups):
-            if not output_zooms or not state_zooms:
-                selected_groups.append(None)
-                continue
-            selected_zooms: Dict[int, torch.Tensor] = {}
-            for zoom, state in state_zooms.items():
-                if zoom not in output_zooms:
-                    raise ValueError(f"Velocity output is missing zoom {zoom}.")
-                output = output_zooms[zoom]
-                n_state_channels = state.shape[-1]
-                if output.shape[-1] < n_state_channels:
-                    raise ValueError(
-                        f"Velocity output at zoom {zoom} has {output.shape[-1]} "
-                        f"channels, but the flow state has {n_state_channels}."
-                    )
-                selected_zooms[int(zoom)] = output[..., :n_state_channels]
-            selected_groups.append(selected_zooms)
-        return selected_groups
-
-    def model_velocity(
-        self,
-        model: Callable,
-        x_t_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        times: torch.Tensor,
-        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
-        conditioning_groups: Optional[
-            Sequence[Optional[Mapping[str, Mapping[int, torch.Tensor]]]]
-        ] = None,
-        **model_kwargs: Any,
-    ) -> Sequence[Optional[Dict[int, torch.Tensor]]]:
-        """
-        Evaluate the velocity model at a continuous flow time.
-
-        :param model: Callable velocity model.
-        :param x_t_groups: Current state groups.
-        :param times: Continuous times of shape ``(b,)``.
-        :param mask_groups: Optional mask groups.
-        :param emb_groups: Optional embedding groups.
-        :param conditioning_groups: Optional deterministic ``mu``/``s`` sidecars.
-        :param model_kwargs: Additional model keyword arguments.
-        :return: Predicted velocity groups.
-        """
-        emb_groups_with_time = self._with_time_embedding(
-            emb_groups,
-            len(x_t_groups),
-            times,
-            conditioning_groups=conditioning_groups,
-        )
-        model_input_groups = self._append_input_conditioning(
-            x_t_groups,
-            emb_groups_with_time,
-        )
-        configured_in_features = getattr(model, "in_features", None)
-        if self.input_conditioning_fields and isinstance(configured_in_features, int):
-            input_feature_counts = {
-                tensor.shape[-1]
-                for group in model_input_groups
-                if group
-                for tensor in group.values()
-            }
-            if input_feature_counts != {configured_in_features}:
-                raise ValueError(
-                    "Flow model `in_features` must equal the state channel plus "
-                    "configured conditioning channels; got "
-                    f"model.in_features={configured_in_features} and input "
-                    f"features={sorted(input_feature_counts)}."
-                )
-        output_groups = model(
-            model_input_groups,
-            emb_groups=emb_groups_with_time,
-            mask_zooms_groups=mask_groups,
-            **model_kwargs,
-        )
+    def model_velocity(self, model, fields, times, mask_zooms=None, emb=None,
+                       conditioning=None, **model_kwargs):
+        embeddings = self._with_time_embedding(emb, times, conditioning)
+        model_input = self._append_input_conditioning(fields, embeddings)
+        in_features = getattr(model, "in_features", None)
+        if self.input_conditioning_fields and isinstance(in_features, int):
+            if any(field.shape[-1] != in_features for field in model_input.values()):
+                raise ValueError("Flow model in_features must match the state plus conditioning channels")
+        output = model(model_input, emb=embeddings, mask_zooms=mask_zooms, **model_kwargs)
         if self.input_conditioning_fields:
-            output_groups = self._select_state_channels(output_groups, x_t_groups)
-        return self.project_residual_groups(output_groups)
+            output = {zoom: output[zoom][..., :state.shape[-1]] for zoom, state in fields.items()}
+        return self.project_residuals(output)
 
     def training_losses(
-        self,
-        model: Callable,
-        gt_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
-        times: torch.Tensor,
-        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
-        noise_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        create_pred_x1: bool = False,
-        conditioning_groups: Optional[
-            Sequence[Optional[Mapping[str, Mapping[int, torch.Tensor]]]]
-        ] = None,
-        **model_kwargs: Any,
-    ) -> List[Tuple[Optional[Dict[int, torch.Tensor]], Optional[Dict[int, torch.Tensor]], Optional[Dict[int, torch.Tensor]]]]:
-        """
-        Compute per-group flow-matching training targets and model outputs.
-
-        :param model: Velocity model.
-        :param gt_groups: Data endpoint groups.
-        :param times: Continuous times of shape ``(b,)``.
-        :param mask_groups: Optional mask groups.
-        :param emb_groups: Optional embedding groups.
-        :param noise_groups: Optional pre-sampled noise endpoint groups.
-        :param create_pred_x1: Whether to return estimated data endpoints.
-        :param conditioning_groups: Optional deterministic ``mu``/``s`` sidecars.
-        :param model_kwargs: Additional model keyword arguments.
-        :return: List of ``(target_velocity, model_output, pred_x1)`` tuples.
-        """
-        if mask_groups is None:
-            mask_groups = [None] * len(gt_groups)
-        if emb_groups is None:
-            emb_groups = [{} for _ in gt_groups]
-        if conditioning_groups is not None and len(conditioning_groups) != len(
-            gt_groups
-        ):
-            raise ValueError(
-                "Conditioning groups must match the number of ground-truth groups."
+        self, model, target, times, mask_zooms=None, emb=None, noise=None,
+        create_pred_x1=False, conditioning=None, **model_kwargs,
+    ):
+        target = self.project_residuals(self.encode_temporal_differences(target, mask_zooms, emb))
+        if noise is None:
+            noise = (
+                self.generate_field_noise(target, emb)
+                if conditioning is None
+                else self.generate_field_noise(target, emb, spatial_scales=conditioning.get("s"))
             )
-        if self.temporal_difference:
-            gt_groups = self.encode_temporal_differences(
-                gt_groups, mask_groups, emb_groups
-            )
-        gt_groups = self.project_residual_groups(gt_groups)
-        if noise_groups is None:
-            noise_groups = []
-            for index, group in enumerate(gt_groups):
-                if not group:
-                    noise_groups.append(None)
-                    continue
-                emb_group = emb_groups[index] if index < len(emb_groups) else None
-                if conditioning_groups is None:
-                    noise = self.generate_noise_for_group(group, emb_group)
-                else:
-                    conditioning = conditioning_groups[index]
-                    noise = self.generate_noise_for_group(
-                        group,
-                        emb_group,
-                        spatial_scales=(
-                            conditioning.get("s")
-                            if conditioning is not None
-                            else None
-                        ),
-                    )
-                noise_groups.append(noise)
-
-        adjusted_noise_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        x_t_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        target_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-
-        for gt_zooms, noise_zooms, mask_zooms in zip(gt_groups, noise_groups, mask_groups):
-            if not gt_zooms:
-                adjusted_noise_groups.append(None)
-                x_t_groups.append(None)
-                target_groups.append(None)
-                continue
-
-            assert noise_zooms is not None
-            adjusted_noise = self.project_residuals(
-                self.apply_mask_to_noise(gt_zooms, noise_zooms, mask_zooms)
-            )
-            adjusted_noise_groups.append(adjusted_noise)
-            x_t_zooms = self.interpolate(gt_zooms, adjusted_noise, times)
-            x_t_groups.append(x_t_zooms)
-            target_groups.append(
-                self.target_velocity(gt_zooms, adjusted_noise, x_t_zooms=x_t_zooms, times=times)
-            )
-
-        model_output_groups = list(
-            self.model_velocity(
-                model,
-                x_t_groups,
-                times,
-                mask_groups=mask_groups,
-                emb_groups=emb_groups,
-                conditioning_groups=conditioning_groups,
-                **model_kwargs,
-            )
+        noise = self.project_residuals(self.apply_mask_to_noise(target, noise, mask_zooms))
+        state = self.interpolate(target, noise, times)
+        velocity_target = self.target_velocity(target, noise, x_t_zooms=state, times=times)
+        velocity = self.model_velocity(
+            model, state, times, mask_zooms=mask_zooms, emb=emb,
+            conditioning=conditioning, **model_kwargs,
         )
-
-        pred_x1_groups: List[Optional[Dict[int, torch.Tensor]]] = []
-        for idx, (x_t_zooms, target_zooms, model_output, mask_zooms) in enumerate(
-            zip(x_t_groups, target_groups, model_output_groups, mask_groups)
-        ):
-            if not x_t_zooms or not target_zooms or not model_output:
-                pred_x1_groups.append(None)
-                continue
-
-            if mask_zooms:
-                model_output_groups[idx] = {
-                    int(zoom): torch.where(
-                        self._known_mask(mask_zooms[zoom]),
-                        target_zooms[zoom],
-                        model_output[zoom],
-                    )
-                    for zoom in target_zooms.keys()
-                }
-                model_output = model_output_groups[idx]
-
-            if create_pred_x1:
-                pred_x1_groups.append(self.pred_x1_from_velocity(x_t_zooms, model_output, times))
-            else:
-                pred_x1_groups.append(None)
-
-        return list(zip(target_groups, model_output_groups, pred_x1_groups))
+        if mask_zooms:
+            velocity = {
+                zoom: torch.where(self._known_mask(mask_zooms[zoom]), value, velocity[zoom])
+                if zoom in mask_zooms else velocity[zoom]
+                for zoom, value in velocity_target.items()
+            }
+        endpoint = self.pred_x1_from_velocity(state, velocity, times) if create_pred_x1 else None
+        return velocity_target, velocity, endpoint

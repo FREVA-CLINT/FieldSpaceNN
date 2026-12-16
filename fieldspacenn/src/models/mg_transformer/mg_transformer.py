@@ -32,27 +32,27 @@ class BlockExecutionStage(nn.Module):
 
     def forward(
         self,
-        x_zooms_groups: Sequence[Dict[int, torch.Tensor]],
+        fields: Dict[int, torch.Tensor],
         context: BlockWrapContext,
-    ) -> List[Dict[int, torch.Tensor]]:
+    ) -> Dict[int, torch.Tensor]:
         wrap_states: List[tuple[BlockWrapOperation, Any]] = []
 
         for operation in self.wrap_operations.values():
-            x_zooms_groups, state = operation.pre(list(x_zooms_groups), context)
+            fields, state = operation.pre(fields, context)
             wrap_states.append((operation, state))
 
         for block in self.blocks.values():
-            x_zooms_groups = block(
-                x_zooms_groups,
+            fields = block(
+                fields,
                 sample_configs=context.sample_configs,
-                mask_groups=context.mask_groups,
-                emb_groups=context.emb_groups,
+                mask_zooms=context.mask_zooms,
+                emb=context.emb,
             )
 
         for operation, state in reversed(wrap_states):
-            x_zooms_groups = operation.post(x_zooms_groups, state, context)
+            fields = operation.post(fields, state, context)
 
-        return list(x_zooms_groups)
+        return fields
 
 
 class MG_Transformer(MG_base_model):
@@ -68,11 +68,9 @@ class MG_Transformer(MG_base_model):
         block_wrap_configs: Optional[Mapping[str, Any]] = None,
         pre_block_configs: Optional[Mapping[str, Any]] = None,
         in_features: int = 1,
-        n_groups_variables: Sequence[int] = [1],
-        n_groups_depths: Optional[Sequence[int]] = None,
-        initialize_indexed_variables_with_same_values: Optional[Sequence[bool]] = None,
-        initialize_indexed_depths_with_same_values: Optional[Sequence[bool]] = None,
-        initialize_indexed_space_with_same_values: Optional[Sequence[bool]] = None,
+        n_variables: int = 1,
+        initialize_indexed_variables_with_same_values: bool = True,
+        initialize_indexed_space_with_same_values: bool = True,
         use_global_embedder: bool = False,
         log_variance_transform: Optional[LogVarianceTransform] = None,
         **kwargs: Any,
@@ -86,12 +84,10 @@ class MG_Transformer(MG_base_model):
         :param block_wrap_configs: Optional mapping of wrap stages or global wrap operations.
         :param pre_block_configs: Optional blocks executed before wrap operations begin.
         :param in_features: Number of input features per variable.
-        :param n_groups_variables: Number of variable groups for attention layers.
-        :param initialize_indexed_variables_with_same_values: Per-group flags
+        :param n_variables: Number of flattened variable channels.
+        :param initialize_indexed_variables_with_same_values: Flag
             controlling identical initialization of variable-indexed parameter rows.
-        :param initialize_indexed_depths_with_same_values: Per-group flags
-            controlling identical initialization of depth-indexed parameter rows.
-        :param initialize_indexed_space_with_same_values: Per-group flags
+        :param initialize_indexed_space_with_same_values: Flag
             controlling identical initialization of space-indexed parameter rows.
         :param log_variance_transform: Optional transform for two-channel mean/log-variance outputs.
         :param kwargs: Additional arguments forwarded to block factories.
@@ -101,34 +97,14 @@ class MG_Transformer(MG_base_model):
 
         self.in_zooms: Sequence[int] = in_zooms
         self.in_features: int = in_features
-        self.n_groups_variables: Sequence[int] = list(n_groups_variables)
-        self.n_groups_depths: Sequence[int] = (
-            list(n_groups_depths) if n_groups_depths is not None else [1] * len(n_groups_variables)
-        )
-        self.initialize_indexed_variables_with_same_values: Sequence[bool] = (
-            list(initialize_indexed_variables_with_same_values)
-            if initialize_indexed_variables_with_same_values is not None
-            else [True] * len(n_groups_variables)
-        )
-        self.initialize_indexed_depths_with_same_values: Sequence[bool] = (
-            list(initialize_indexed_depths_with_same_values)
-            if initialize_indexed_depths_with_same_values is not None
-            else [True] * len(n_groups_variables)
-        )
-        self.initialize_indexed_space_with_same_values: Sequence[bool] = (
-            list(initialize_indexed_space_with_same_values)
-            if initialize_indexed_space_with_same_values is not None
-            else [True] * len(n_groups_variables)
-        )
-        self.use_global_embedder: bool = use_global_embedder
-        self.block_build_kwargs: Dict[str, Any] = dict(kwargs)
-        self.global_embedders: nn.ModuleDict = (
-            self._build_global_embedders(
-                block_configs,
-                block_wrap_configs,
-                pre_block_configs,
-            )
-            if self.use_global_embedder
+        self.n_variables = n_variables
+        self.initialize_indexed_variables_with_same_values = initialize_indexed_variables_with_same_values
+        self.initialize_indexed_space_with_same_values = initialize_indexed_space_with_same_values
+        self.use_global_embedder = use_global_embedder
+        self.block_build_kwargs = dict(kwargs)
+        self.global_embedders = (
+            self._build_global_embedders(block_configs, block_wrap_configs, pre_block_configs)
+            if use_global_embedder
             else nn.ModuleDict()
         )
         if self.global_embedders:
@@ -173,13 +149,7 @@ class MG_Transformer(MG_base_model):
                 stage_in_zooms = list(current_in_zooms)
                 stage_in_features = list(current_in_features)
                 if isinstance(wrap_conf, BlockWrapConfig):
-                    stage_build_kwargs.update(
-                        wrap_conf.get_block_build_overrides(
-                            n_groups_variables=self.n_groups_variables,
-                            n_groups_depths=self.n_groups_depths,
-                            base_block_kwargs=stage_build_kwargs,
-                        )
-                    )
+
                     stage_in_zooms = wrap_conf.get_stage_input_zooms(current_in_zooms)
                     stage_in_features = wrap_conf.get_stage_input_features(
                         current_in_zooms=current_in_zooms,
@@ -226,14 +196,6 @@ class MG_Transformer(MG_base_model):
             if block_wrap_configs:
                 for wrap_key, wrap_conf in block_wrap_configs.items():
                     assert isinstance(wrap_key, str), "block wrap keys should be strings"
-                    if isinstance(wrap_conf, BlockWrapConfig):
-                        self.block_build_kwargs.update(
-                            wrap_conf.get_block_build_overrides(
-                                n_groups_variables=self.n_groups_variables,
-                                n_groups_depths=self.n_groups_depths,
-                                base_block_kwargs=self.block_build_kwargs,
-                            )
-                        )
                     self.block_wrap_operations[wrap_key] = create_block_wrap_operation(
                         wrap_conf,
                         grid_layers=self.grid_layers,
@@ -383,79 +345,35 @@ class MG_Transformer(MG_base_model):
         blocks = nn.ModuleDict()
         current_in_zooms = list(in_zooms)
         current_in_features = list(in_features)
-        block_build_kwargs = dict(block_build_kwargs)
-        current_n_groups_variables = list(
-            block_build_kwargs.pop(
-                "n_groups_variables", self.n_groups_variables
-            )
-        )
-
+        n_variables = self.n_variables
         for block_key, block_conf in block_configs.items():
-            assert isinstance(block_key, str), "block keys should be strings"
-            current_block_build_kwargs = dict(block_build_kwargs)
-            block_n_groups_variables = current_n_groups_variables
-            block_n_groups_depths = list(current_block_build_kwargs.pop("n_groups_depths", self.n_groups_depths))
-            block_initialize_indexed_variables_with_same_values = list(
-                current_block_build_kwargs.pop("initialize_indexed_variables_with_same_values", self.initialize_indexed_variables_with_same_values)
-            )
-            block_initialize_indexed_depths_with_same_values = list(
-                current_block_build_kwargs.pop("initialize_indexed_depths_with_same_values", self.initialize_indexed_depths_with_same_values)
-            )
-            block_initialize_indexed_space_with_same_values = list(
-                current_block_build_kwargs.pop("initialize_indexed_space_with_same_values", self.initialize_indexed_space_with_same_values)
-            )
             block = create_encoder_decoder_block(
                 block_conf,
                 current_in_zooms,
                 current_in_features,
-                block_n_groups_variables,
+                n_variables,
                 self.grid_layers,
-                block_n_groups_depths,
-                block_initialize_indexed_variables_with_same_values,
-                block_initialize_indexed_depths_with_same_values,
-                block_initialize_indexed_space_with_same_values,
-                **current_block_build_kwargs,
+                self.initialize_indexed_variables_with_same_values,
+                self.initialize_indexed_space_with_same_values,
+                **block_build_kwargs,
             )
-
             blocks[block_key] = block
             current_in_features = list(block.out_features)
             current_in_zooms = list(block.out_zooms)
-            current_n_groups_variables = list(
-                getattr(
-                    block,
-                    "n_groups_variables_out",
-                    getattr(
-                        block,
-                        "n_groups_variables",
-                        block_n_groups_variables,
-                    ),
-                )
-            )
-
-        self.n_groups_variables = current_n_groups_variables
-
+            n_variables = getattr(block, "n_variables_out", block.n_variables)
+        self.n_variables = n_variables
         return blocks, current_in_zooms, current_in_features
 
     def _prime_global_embedding_cache(
         self,
-        emb_groups: Optional[Sequence[Optional[Dict[str, Any]]]],
+        emb: Dict[str, Any],
         sample_configs: Mapping[int, Any],
     ) -> None:
-        if emb_groups is None or not self.global_embedders:
-            return
-
-        for emb_group in emb_groups:
-            if emb_group is None:
-                continue
-
-            emb_group[GLOBAL_EMBEDDER_CACHE_KEY] = {}
-            for zoom_key, embedder in self.global_embedders.items():
-                zoom = int(zoom_key)
-                emb_group[GLOBAL_EMBEDDER_CACHE_KEY][zoom_key] = embedder(
-                    emb_group,
-                    sample_configs=sample_configs,
-                    output_zoom=zoom,
-                )
+        if self.global_embedders:
+            emb[GLOBAL_EMBEDDER_CACHE_KEY] = {
+                zoom: embedder(emb, sample_configs=sample_configs, output_zoom=int(zoom))
+                for zoom, embedder in self.global_embedders.items()
+            }
 
     def decode(
         self,
@@ -467,7 +385,7 @@ class MG_Transformer(MG_base_model):
         """
         Decode a single zoom-mapping into a requested zoom.
 
-        :param x_zooms: Mapping from zoom level to tensor of shape ``(b, v, t, n, d, f)``.
+        :param x_zooms: Mapping from zoom level to tensor of shape ``(b, v, t, n, f)``.
         :param sample_configs: Sampling configuration dictionary per zoom.
         :param out_zoom: Optional target zoom level to decode outputs into.
         :param emb: Optional embedding dictionary for decoding.
@@ -478,91 +396,63 @@ class MG_Transformer(MG_base_model):
 
     def forward(
         self,
-        x_zooms_groups: Optional[Sequence[Dict[int, torch.Tensor]]] = None,
-        mask_zooms_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
-        emb_groups: Optional[Sequence[Dict[str, Any]]] = None,
-        sample_configs: Mapping[int, Any] = {},
+        x_zooms: Dict[int, torch.Tensor],
+        mask_zooms: Optional[Dict[int, torch.Tensor]] = None,
+        emb: Optional[Dict[str, Any]] = None,
+        sample_configs: Optional[Mapping[int, Any]] = None,
         out_zoom: Optional[int] = None,
-    ) -> Sequence[Dict[int, torch.Tensor]]:
-        """
-        Forward pass through the multi-grid transformer.
-
-        :param x_zooms_groups: List of per-group zoom mappings with tensors of shape
-            ``(b, v, t, n, d, f)``.
-        :param mask_zooms_groups: Optional list of mask mappings aligned with inputs, each
-            matching the data tensor shape ``(b, v, t, n, d, f)``.
-        :param emb_groups: Optional list of embedding dictionaries aligned with inputs.
-        :param sample_configs: Sampling configuration dictionary per zoom.
-        :param out_zoom: Optional target zoom level to decode outputs into.
-        :return: Output zoom-group mappings.
-        """
-
-        x_zooms_groups, mask_zooms_groups, emb_groups, sample_configs = create_missing_zooms(
-            x_zooms_groups, self.in_zooms, mask_zooms_groups, emb_groups, sample_configs=sample_configs)
-        self._prime_global_embedding_cache(emb_groups, sample_configs)
-
-        context = BlockWrapContext(
-            mask_groups=mask_zooms_groups,
-            emb_groups=emb_groups,
-            sample_configs=sample_configs,
+    ) -> Dict[int, torch.Tensor]:
+        """Run the transformer on one (batch, variable, time, cell, feature) field per zoom."""
+        fields, masks, embeddings, configs = create_missing_zooms(
+            x_zooms, self.in_zooms, mask_zooms, emb, sample_configs
         )
-
-        x_zooms_groups = self._run_execution_stages(x_zooms_groups, context)
-
+        self._prime_global_embedding_cache(embeddings, configs)
+        context = BlockWrapContext(mask_zooms=masks, emb=embeddings, sample_configs=configs)
+        fields = self._run_execution_stages(fields, context)
         if out_zoom is not None:
-            for i, x_zooms in enumerate(x_zooms_groups):
-                x_zooms_groups[i] = (
-                    self.decoder(x_zooms, sample_configs=sample_configs, out_zoom=out_zoom)
-                    if x_zooms
-                    else {}
-                )
-
+            fields = self.decoder(fields, sample_configs=configs, out_zoom=out_zoom)
         if self.log_variance_transform is not None:
-            return [
-                {
-                    zoom: self.log_variance_transform(tensor) if tensor.shape[-1] == 2 else tensor
-                    for zoom, tensor in group.items()
-                }
-                for group in x_zooms_groups
-            ]
-
-        return x_zooms_groups
+            fields = {
+                zoom: self.log_variance_transform(tensor) if tensor.shape[-1] == 2 else tensor
+                for zoom, tensor in fields.items()
+            }
+        return fields
 
     def _run_execution_stages(
         self,
-        x_zooms_groups: Sequence[Dict[int, torch.Tensor]],
+        fields: Dict[int, torch.Tensor],
         context: BlockWrapContext,
-    ) -> List[Dict[int, torch.Tensor]]:
+    ) -> Dict[int, torch.Tensor]:
         if self.pre_stage.blocks:
-            x_zooms_groups = self.pre_stage(x_zooms_groups, context)
+            fields = self.pre_stage(fields, context)
 
         if getattr(self, "block_stages", None):
             for stage in self.block_stages.values():
-                x_zooms_groups = stage(x_zooms_groups, context)
-            return list(x_zooms_groups)
+                fields = stage(fields, context)
+            return fields
 
-        return self._run_block_sequence_with_wraps(x_zooms_groups, context)
+        return self._run_block_sequence_with_wraps(fields, context)
 
     def _run_block_sequence_with_wraps(
         self,
-        x_zooms_groups: Sequence[Dict[int, torch.Tensor]],
+        fields: Dict[int, torch.Tensor],
         context: BlockWrapContext,
-    ) -> List[Dict[int, torch.Tensor]]:
+    ) -> Dict[int, torch.Tensor]:
         wrap_states: List[tuple[BlockWrapOperation, Any]] = []
 
         for operation in self.block_wrap_operations.values():
-            x_zooms_groups, state = operation.pre(list(x_zooms_groups), context)
+            fields, state = operation.pre(fields, context)
             wrap_states.append((operation, state))
 
         for block in self.Blocks.values():
-            x_zooms_groups = block(
-                x_zooms_groups,
+            fields = block(
+                fields,
                 sample_configs=context.sample_configs,
-                mask_groups=context.mask_groups,
-                emb_groups=context.emb_groups,
+                mask_zooms=context.mask_zooms,
+                emb=context.emb,
             )
 
         for operation, state in reversed(wrap_states):
-            x_zooms_groups = operation.post(x_zooms_groups, state, context)
+            fields = operation.post(fields, state, context)
 
-        return list(x_zooms_groups)
+        return fields

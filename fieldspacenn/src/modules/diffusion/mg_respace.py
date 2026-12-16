@@ -184,27 +184,13 @@ class _WrappedModel:
         self.original_num_steps: int = original_num_steps
 
     def __call__(self, x: Any, **kwargs: Any) -> Any:
-        """
-        Call the wrapped model with rescaled diffusion steps.
-
-        :param x: Input tensor or list of grouped zoom tensors. Individual tensors
-            are expected to have shape ``(b, v, t, n, d, f)``.
-        :param kwargs: Keyword arguments including emb_groups, mask_zooms_groups, etc.
-            `emb_groups` may contain "DiffusionStepEmbedder" tensors of shape ``(b,)``.
-        :return: Output from the model with rescaled diffusion steps.
-        """
-        emb_groups = kwargs.get("emb_groups")
-        if emb_groups:
-            for emb in emb_groups:
-                if emb and "DiffusionStepEmbedder" in emb:
-                    diffusion_steps = emb["DiffusionStepEmbedder"]
-                    map_tensor = torch.tensor(self.diffusion_step_map, device=diffusion_steps.device, dtype=diffusion_steps.dtype)
-                    new_ts = map_tensor[diffusion_steps]  # Map diffusion steps
-
-                    # Rescale steps if necessary
-                    if self.rescale_steps:
-                        new_ts = new_ts.float() * (1000.0 / self.original_num_steps)
-                    emb["DiffusionStepEmbedder"] = new_ts
-            kwargs["emb_groups"] = emb_groups
-
+        embeddings = dict(kwargs.get("emb") or {})
+        steps = embeddings.get("DiffusionStepEmbedder")
+        if steps is not None:
+            mapping = torch.tensor(self.diffusion_step_map, device=steps.device)
+            mapped = mapping[steps.long()]
+            if self.rescale_steps:
+                mapped = mapped.float() * (1000.0 / self.original_num_steps)
+            embeddings["DiffusionStepEmbedder"] = mapped
+            kwargs["emb"] = embeddings
         return self.model(x, **kwargs)

@@ -7,8 +7,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-AXIS_ORDER: tuple[str, ...] = ("v", "t", "n", "d")
-AXIS_TO_DIM: Dict[str, int] = {"v": 1, "t": 2, "n": 3, "d": 4}
+AXIS_ORDER: tuple[str, ...] = ("v", "t", "n")
+AXIS_TO_DIM: Dict[str, int] = {"v": 1, "t": 2, "n": 3}
 DIM_TO_AXIS: Dict[int, str] = {dim: axis for axis, dim in AXIS_TO_DIM.items()}
 LEGACY_ALIAS_TO_AXIS: Dict[str, str] = {
     "n_variables": "v",
@@ -17,19 +17,13 @@ LEGACY_ALIAS_TO_AXIS: Dict[str, str] = {
     "rank_time": "t",
     "n_space": "n",
     "rank_space": "n",
-    "n_depths": "d",
-    "rank_depth": "d",
 }
 
 
-def _get_layer_variable_indices(emb: Optional[Dict[str, Any]]) -> Any:
+def _get_layer_variable_indices(emb: Optional[Dict[str, Any]]) -> Optional[torch.Tensor]:
     if emb is None:
-        raise KeyError("Embedding dictionary is required for variable-wise parameter selection.")
-    if "variables_sampled" in emb:
-        return emb["variables_sampled"]
-    if "VariableEmbedder" in emb:
-        return emb["VariableEmbedder"]
-    raise KeyError("Expected `variables_sampled` (or fallback `VariableEmbedder`) in embedding dictionary.")
+        return None
+    return emb.get("weight_ids", emb.get("variables_sampled", emb.get("VariableEmbedder")))
 
 
 def _axis_runtime_size(reference: Union[torch.Tensor, Sequence[int]], dim: int) -> int:
@@ -53,16 +47,12 @@ def build_indexed_dims(
     n_space: int = 1,
     rank_space: Optional[int] = None,
     same_values_space: bool = False,
-    n_depths: int = 1,
-    rank_depth: Optional[int] = None,
-    same_values_depths: bool = False,
 ) -> "OrderedDict[str, Dict[str, Any]]":
     indexed_dims: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
     values = {
         "v": (n_variables, rank_variables, True, same_values_variables),
         "t": (n_times, rank_time, False, same_values_times),
         "n": (n_space, rank_space, False, same_values_space),
-        "d": (n_depths, rank_depth, False, same_values_depths),
     }
     for axis in AXIS_ORDER:
         n_features, rank, use_emb_indices, same_values = values[axis]
@@ -128,20 +118,15 @@ def get_runtime_index_tensors(
 ) -> Dict[str, torch.Tensor]:
     indexed_dims = normalize_indexed_dims(indexed_dims=indexed_dims)
     runtime_indices: Dict[str, torch.Tensor] = {}
-    prefix_shape = list(reference.shape[:5])
+    prefix_shape = list(reference.shape[:4])
     device = reference.device
 
     for axis, spec in indexed_dims.items():
         axis_dim = AXIS_TO_DIM[axis]
         axis_size = _axis_runtime_size(reference, axis_dim)
-        if axis_size > int(spec["n_features"]):
-            raise ValueError(
-                f"Indexed axis `{axis}` has runtime size {axis_size}, which exceeds configured "
-                f"n_features={spec['n_features']}."
-            )
-
-        if spec["use_emb_indices"]:
-            axis_indices = _get_layer_variable_indices(emb).to(device=device, dtype=torch.long)
+        axis_indices = _get_layer_variable_indices(emb) if spec["use_emb_indices"] else None
+        if axis_indices is not None:
+            axis_indices = axis_indices.to(device=device, dtype=torch.long)
             if axis_indices.ndim == 1:
                 axis_indices = axis_indices.unsqueeze(0)
             if axis_indices.shape[0] == 1 and prefix_shape[0] > 1:
@@ -160,10 +145,12 @@ def get_runtime_index_tensors(
                     f"min={int(axis_indices.min().item())}, max={int(axis_indices.max().item())}."
                 )
         else:
+            if axis_size > int(spec["n_features"]):
+                raise ValueError(f"Indexed axis {axis!r} exceeds its parameter table without explicit indices")
             axis_indices = torch.arange(axis_size, device=device, dtype=torch.long)
 
-        view_shape = [1, 1, 1, 1, 1]
-        if spec["use_emb_indices"]:
+        view_shape = [1, 1, 1, 1]
+        if axis_indices.ndim == 2:
             view_shape[0] = prefix_shape[0]
         view_shape[axis_dim] = axis_size
         runtime_indices[axis] = axis_indices.view(*view_shape)
@@ -277,7 +264,7 @@ class TuckerFacLayer(nn.Module):
     :param in_features: Input feature shape(s).
     :param out_features: Output feature shape(s).
     :param ranks: Per-feature ranks for factorization.
-    :param indexed_dims: Optional indexed axis specification for ``(v, t, n, d)``.
+    :param indexed_dims: Optional indexed axis specification for ``(v, t, n)``.
     :param n_variables: Legacy alias for indexed variable dims.
     :param rank_variables: Legacy alias for indexed variable rank.
     :param rank_embedding: Optional rank of a dynamic embedding factor.
@@ -315,7 +302,7 @@ class TuckerFacLayer(nn.Module):
 
         self.factor_letters: Iterator[str] = iter("aefghijklmopqruwxyz")
         self.core_letters: Iterator[str] = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        self.prefix_subscripts: str = "bvtnd"
+        self.prefix_subscripts: str = "bvtn"
         self.in_features: List[int] = list(in_features)
         self.out_features: List[int] = list(out_features)
         self.n_variables: int = int(n_variables)
@@ -397,7 +384,6 @@ class TuckerFacLayer(nn.Module):
                 "v": "v",
                 "t": "t",
                 "s": "n",
-                "d": "d",
             }
             self.embedding_factor_dims = tuple(
                 dim for dim in factor_dims if dim != "c"
@@ -563,8 +549,8 @@ class TuckerFacLayer(nn.Module):
 
         # A plain EmbedderSequential returns the canonical field layout.  The
         # field-space adapter returns the compact representation directly.
-        if factor.ndim == 6 and factor.ndim != len(self.embedding_factor_dims) + 1:
-            canonical_dims = ("b", "v", "t", "s", "d")
+        if factor.ndim == 5 and factor.ndim != len(self.embedding_factor_dims) + 1:
+            canonical_dims = ("b", "v", "t", "s")
             for dim_index in reversed(range(len(canonical_dims))):
                 if canonical_dims[dim_index] in self.embedding_factor_dims:
                     continue
@@ -600,7 +586,7 @@ class TuckerFacLayer(nn.Module):
 
     def add_bias(self, x: torch.Tensor, bias: torch.Tensor):
         """
-        Add shared or indexed bias with correct broadcasting over ``(v, t, n, d)``.
+        Add shared or indexed bias with correct broadcasting over ``(v, t, n)``.
         """
         if bias.ndim == len(self.out_features):
             bias = bias.view(*([1] * 5), *self.out_features)
@@ -615,14 +601,14 @@ class TuckerFacLayer(nn.Module):
         """
         Apply Tucker factorized transformation.
 
-        :param x: Input tensor of shape ``(b, v, t, n, d, f_in...)``.
+        :param x: Input tensor of shape ``(b, v, t, n, f_in...)``.
         :param emb: Optional embedding dictionary.
         :param sample_configs: Sampling configuration forwarded to the dynamic
             embedding factor.
-        :return: Output tensor of shape ``(b, v, t, n, d, f_out...)``.
+        :return: Output tensor of shape ``(b, v, t, n, f_out...)``.
         """
 
-        x_prefix = list(x.shape[:5])
+        x_prefix = list(x.shape[:4])
         x = x.reshape(*x_prefix, *self.in_features)
 
         core = self._select_core(x, emb=emb)
