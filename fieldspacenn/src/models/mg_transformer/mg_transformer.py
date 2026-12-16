@@ -6,6 +6,7 @@ import torch.nn as nn
 
 from ...modules.field_space.field_space_base import DiffDecoder, GLOBAL_EMBEDDER_CACHE_KEY
 from ...modules.embedding.embedder import get_embedder
+from ...utils.two_channel_prediction import LogVarianceTransform
 from .block_wrap_operations import (
     BlockWrapContext,
     BlockWrapConfig,
@@ -73,6 +74,7 @@ class MG_Transformer(MG_base_model):
         initialize_indexed_depths_with_same_values: Optional[Sequence[bool]] = None,
         initialize_indexed_space_with_same_values: Optional[Sequence[bool]] = None,
         use_global_embedder: bool = False,
+        log_variance_transform: Optional[LogVarianceTransform] = None,
         **kwargs: Any,
     ) -> None:
         """
@@ -91,6 +93,7 @@ class MG_Transformer(MG_base_model):
             controlling identical initialization of depth-indexed parameter rows.
         :param initialize_indexed_space_with_same_values: Per-group flags
             controlling identical initialization of space-indexed parameter rows.
+        :param log_variance_transform: Optional transform for two-channel mean/log-variance outputs.
         :param kwargs: Additional arguments forwarded to block factories.
         :return: None.
         """
@@ -248,6 +251,7 @@ class MG_Transformer(MG_base_model):
                 list(self.Blocks.values())[-1].out_features = [current_in_features[0]]
 
         self.decoder: DiffDecoder = DiffDecoder()
+        self.log_variance_transform = log_variance_transform
 
     def _iter_embedding_block_configs(
         self,
@@ -512,6 +516,15 @@ class MG_Transformer(MG_base_model):
                     if x_zooms
                     else {}
                 )
+
+        if self.log_variance_transform is not None:
+            return [
+                {
+                    zoom: self.log_variance_transform(tensor) if tensor.shape[-1] == 2 else tensor
+                    for zoom, tensor in group.items()
+                }
+                for group in x_zooms_groups
+            ]
 
         return x_zooms_groups
 

@@ -24,6 +24,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
         spatial_noise_scale: float = 1.0,
         scale_std_by_one_minus_tau: bool = False,
         uncertainty_loss_exponent: float = 0.0,
+        use_source_for_history: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -45,6 +46,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
         self.spatial_noise_scale = float(spatial_noise_scale)
         self.scale_std_by_one_minus_tau = bool(scale_std_by_one_minus_tau)
         self.uncertainty_loss_exponent = float(uncertainty_loss_exponent)
+        self.use_source_for_history = bool(use_source_for_history)
         if self.uncertainty_loss_exponent not in {0.0, 1.0, 2.0}:
             raise ValueError("`uncertainty_loss_exponent` must be 0, 1, or 2.")
         if (
@@ -103,6 +105,15 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
             self.deterministic_model.eval()
         return self
 
+    def _history_mask(
+        self, mask_group: Optional[Dict[int, torch.Tensor]], zoom: int
+    ) -> Optional[torch.Tensor]:
+        """Select known source values using the generation mask when enabled."""
+        if not self.use_source_for_history or not mask_group:
+            return None
+        mask = mask_group.get(zoom, mask_group.get(str(zoom)))
+        return None if mask is None else self.flow_matching._known_mask(mask)
+
     def _predict_deterministic(
         self,
         source_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
@@ -151,28 +162,37 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
             sigmas: Optional[Dict[int, torch.Tensor]] = (
                 {} if has_error_scale else None
             )
+            mask_group = (
+                mask_groups[group_index]
+                if mask_groups and group_index < len(mask_groups)
+                else None
+            )
             for zoom, source in source_group.items():
                 zoom = int(zoom)
+                history = self._history_mask(mask_group, zoom)
                 if zoom not in self.deterministic_zooms:
                     means[zoom] = source
                     if sigmas is not None:
                         sigmas[zoom] = torch.ones_like(source)
-                    continue
-
-                if zoom not in prediction_group:
-                    raise ValueError(
-                        f"Deterministic model output is missing zoom {zoom}."
-                    )
-                prediction = prediction_group[zoom].detach()
-                if has_error_scale:
-                    mean, sigma = split_mean_and_error_scale(prediction)
-                    # ``mean`` is a view into the two-channel prediction. Clone it
-                    # so retaining the mean does not also retain log-variance storage.
-                    means[zoom] = mean.clone()
-                    assert sigmas is not None
-                    sigmas[zoom] = sigma
                 else:
-                    means[zoom] = prediction
+                    if zoom not in prediction_group:
+                        raise ValueError(
+                            f"Deterministic model output is missing zoom {zoom}."
+                        )
+                    prediction = prediction_group[zoom].detach()
+                    if sigmas is not None:
+                        mean, sigmas[zoom] = split_mean_and_error_scale(prediction)
+                    else:
+                        mean = prediction
+                    if history is not None:
+                        mean = torch.where(history.expand_as(mean), source, mean)
+                    elif sigmas is not None:
+                        # Avoid retaining the storage of the two-channel prediction.
+                        mean = mean.clone()
+                    means[zoom] = mean
+
+                if history is not None and sigmas is not None:
+                    sigmas[zoom] = sigmas[zoom].masked_fill(history, 0.0)
             mean_groups.append(means)
             sigma_groups.append(sigmas)
         return mean_groups, sigma_groups
@@ -322,6 +342,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
     def _loss_weights_from_sigma(
         self,
         sigma_groups: Sequence[Optional[Dict[int, torch.Tensor]]],
+        mask_groups: Optional[Sequence[Optional[Dict[int, torch.Tensor]]]] = None,
     ) -> Optional[List[Optional[Dict[int, torch.Tensor]]]]:
         if self.uncertainty_loss_exponent == 0:
             return None
@@ -332,14 +353,23 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
             )
 
         weights: List[Optional[Dict[int, torch.Tensor]]] = []
-        for sigma_group in sigma_groups:
+        for group_index, sigma_group in enumerate(sigma_groups):
             if not sigma_group:
                 weights.append(None)
                 continue
             group_weights = {}
+            mask_group = (
+                mask_groups[group_index]
+                if mask_groups and group_index < len(mask_groups)
+                else None
+            )
             for zoom, sigma in sigma_group.items():
                 if zoom in self.deterministic_zooms:
                     sigma = sigma.detach()
+                    history = self._history_mask(mask_group, zoom)
+                    if history is not None:
+                        # Known values have zero conditioning noise and unit loss weight.
+                        sigma = sigma.masked_fill(history, 1.0)
                     # Inverse variance can exceed the float16 range.
                     if sigma.dtype in {torch.float16, torch.bfloat16}:
                         sigma = sigma.float()
@@ -386,7 +416,7 @@ class LightningMGResidualFlowMatchingModel(LightningMGFlowMatchingModel):
                 mask_groups,
             ),
             conditioning_groups,
-            self._loss_weights_from_sigma(sigma_groups) if include_loss_weights else None,
+            self._loss_weights_from_sigma(sigma_groups, mask_groups) if include_loss_weights else None,
         )
 
     def _prepare_flow_target_groups(
